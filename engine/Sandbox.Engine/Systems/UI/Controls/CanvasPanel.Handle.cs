@@ -6,7 +6,7 @@ public partial class CanvasPanel
 	/// A draggable panel on a canvas. By default it positions itself in canvas coordinates,
 	/// retaining its CSS size through zoom. Override the drag methods to edit other data instead.
 	/// </summary>
-	public new class Handle : Panel
+	public class Handle : Panel
 	{
 		/// <summary>
 		/// Directions in which the handle can move.

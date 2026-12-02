@@ -147,7 +147,7 @@ public class AppSystem : IBlowoutGameProcessor
 			NativeEngine.EngineGlobal.Plat_SetCurrentFrame( 0 );
 			try
 			{
-				BlowoutEngine.Current.Run();
+				BlowoutEngine.Current?.Run();
 			}
 			catch ( Exception e)
 			{

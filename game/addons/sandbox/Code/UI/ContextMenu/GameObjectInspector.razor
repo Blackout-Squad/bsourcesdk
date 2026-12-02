@@ -166,7 +166,7 @@
         MaterialGroups = new();
         BodyParts = new();
 
-        foreach (var c in Target.SelectMany(x => x.Components.GetAll()).Distinct().GroupBy(x => x is Collider ? typeof(Collider) : x.GetType()))
+        foreach (var c in Target.SelectMany(x => x.Components.GetAll().OfType<Component>()).Distinct().GroupBy(x => x is Collider ? typeof(Collider) : x.GetType()))
         {
             CollectProperties(c.ToArray());
         }

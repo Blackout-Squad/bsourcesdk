@@ -435,7 +435,7 @@ partial class ObjectSelection
 
 			using var scope = SceneEditorSession.Scope();
 			var destroyedComponents = _modelRenderers
-				.SelectMany( x => x.GameObject.Components.GetAll().Where( c => c.IsValid() && c is not MeshComponent ) )
+				.SelectMany( x => x.GameObject.Components.GetAll().OfType<Component>().Where( c => c.IsValid() && c is not MeshComponent ) )
 				.ToArray();
 
 			using ( SceneEditorSession.Active.UndoScope( "Convert Model(s) To Mesh" )
@@ -462,7 +462,7 @@ partial class ObjectSelection
 					meshComponent.SmoothingAngle = 180.0f;
 
 					meshComponent.RebuildMesh();
-					foreach ( var component in gameObject.Components.GetAll().Where( c => c.IsValid() && c != meshComponent ).ToArray() )
+					foreach ( var component in gameObject.Components.GetAll().OfType<Component>().Where( c => c.IsValid() && c != meshComponent ).ToArray() )
 					{
 						component.Destroy();
 					}

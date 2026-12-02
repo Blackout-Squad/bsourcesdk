@@ -16,7 +16,7 @@ public abstract partial class PanelComponent : Component, IPanelComponent, Compo
 	/// </summary>
 	public Panel Panel => panel;
 
-	public BlowoutColor Color { get => Panel.Style.BackgroundColor.Value.ToBlowoutColor(); set => Panel.Style.BackgroundColor = value; }
+	BlowoutColor IBlowoutUIGraphic.Color { get => Panel.Style.BackgroundColor.Value.ToBlowoutColor(); set => Panel.Style.BackgroundColor = value; }
 
 	string loadedStyleSheet;
 

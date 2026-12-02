@@ -172,12 +172,14 @@ public class EyeDropperTool : EditorTool
 
 		var candidates = obj.Components
 			.GetAll( TargetProperty.PropertyType, FindMode.EnabledInSelfAndDescendants )
+			.OfType<Component>()
 			.ToList();
 
 		if ( candidates.Count == 0 )
 		{
 			candidates = obj.Components
 				.GetAll( TargetProperty.PropertyType, FindMode.DisabledInSelfAndDescendants )
+				.OfType<Component>()
 				.ToList();
 		}
 

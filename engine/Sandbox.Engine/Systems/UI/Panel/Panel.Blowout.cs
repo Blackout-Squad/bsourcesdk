@@ -9,11 +9,11 @@ namespace Sandbox.UI;
 
 public partial class Panel : IBlowoutUINativeVisualPanel
 {
-	public BlowoutUIElementNativeHandle Handle => new BlowoutUIElementNativeHandle( this );
+	BlowoutUIElementNativeHandle IBlowoutUINativeVisualPanel.Handle => new BlowoutUIElementNativeHandle( this );
 
-	public string Name => ElementName;
+	string IBlowoutUINativeVisualPanel.Name => ElementName;
 
-	public bool IsEnabled { get => HasClass("disabled"); set 
+	public bool IsEnabled { get => !HasClass( "disabled" ); set 
 		{
 			if ( value )
 				RemoveClass( "disabled" );

@@ -51,7 +51,7 @@ public sealed class WorldPanel : Renderer, IRootPanelComponent
 		}
 	} = 1000.0f;
 
-    public BlowoutColor Color { get => worldPanel.Style.BackgroundColor.Value.ToBlowoutColor(); set => worldPanel.Style.BackgroundColor = value; }
+    BlowoutColor IBlowoutUIGraphic.Color { get => worldPanel.Style.BackgroundColor.Value.ToBlowoutColor(); set => worldPanel.Style.BackgroundColor = value; }
 
     public enum HAlignment
 	{
