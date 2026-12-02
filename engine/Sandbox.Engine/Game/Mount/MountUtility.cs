@@ -1,5 +1,6 @@
 ﻿namespace Sandbox.Mounting;
 
+[Expose]
 public static class MountUtility
 {
 	static readonly Dictionary<string, Texture> _cache = new();
@@ -76,17 +77,15 @@ public static class MountUtility
 			return cached;
 
 		// Disk cache
-		var cacheKey = $"preview/icons/{path.Md5()}.png";
-		if ( FileSystem.Cache.TryGet( cacheKey, out var data ) )
+		var cache = new ThumbnailCache( path );
+		if ( cache.Load() is { } tex )
 		{
-			using var bitmap = Bitmap.CreateFromBytes( data );
-			var tex = bitmap.ToTexture( true );
 			_cache[path] = tex;
 			return tex;
 		}
 
 		// Queue render job
-		var job = new RenderJob( path, cacheKey );
+		var job = new RenderJob( path, cache );
 		_jobs.Add( job );
 		_cache[path] = job.Texture;
 
@@ -109,9 +108,128 @@ public static class MountUtility
 
 	internal static void FlushCache()
 	{
+		foreach ( var job in _jobs )
+			job.Texture.IsLoaded = true;
+
 		_jobs.Clear();
 		_activeJobs.Clear();
 		_cache.Clear();
+	}
+
+	[ConCmd( "mount_generatethumbs", Help = "Generate a thumbnail for all scenes from a mount", Flags = ConVarFlags.Protected )]
+	internal static async void GenerateThumbs( string ident )
+	{
+		var mount = Directory.Get( ident );
+		if ( mount is null )
+		{
+			Log.Error( $"Mount '{ident}' not found" );
+			return;
+		}
+
+		IEnumerable<ResourceLoader> scenes = mount.GetAll( ResourceType.Scene );
+		Log.Info( $"Generating thumbs for {scenes.Count()} scene(s) from {mount.Title}.." );
+
+		foreach ( var sceneLoader in scenes )
+		{
+			await GenerateMapThumb( sceneLoader );
+		}
+
+		Log.Info( "..complete!" );
+	}
+
+	[ConCmd( "mount_generatethumb", Help = @"Generate a thumbnail for a mount scene", Flags = ConVarFlags.Protected )]
+	internal static async void GenerateMapThumb( string path )
+	{
+		if ( !path.EndsWith( ".scene", StringComparison.OrdinalIgnoreCase ) )
+		{
+			path = $"{path}.scene";
+		}
+
+		var loader = FindLoader( path );
+		if ( loader is null || loader.Type != ResourceType.Scene )
+		{
+			Log.Error( $"Mount scene not found: '{path}'" );
+			return;
+		}
+
+		await GenerateMapThumb( loader );
+	}
+
+	static async Task<bool> GenerateMapThumb( ResourceLoader sceneLoader )
+	{
+		var fs = sceneLoader.Mount.ThumbsFileSystem;
+		if ( fs is null )
+		{
+			Log.Error( $"Mount '{sceneLoader.Mount.Ident}' has nowhere to write thumbs" );
+			return false;
+		}
+
+		SceneFile sceneFile = null;
+		var scene = Scene.CreateEditorScene();
+
+		try
+		{
+			using var scope = scene.Push();
+
+			sceneFile = await sceneLoader.GetOrCreate() as SceneFile;
+			if ( sceneFile is null || !scene.Load( sceneFile ) )
+			{
+				Log.Error( $"Failed to load scene: '{sceneLoader.Path}'" );
+				return false;
+			}
+
+			await Task.Yield();
+
+			var go = new GameObject( true, "camera" );
+			var cc = go.AddComponent<CameraComponent>();
+			cc.BackgroundColor = Color.Transparent;
+			cc.WorldRotation = new Angles( 20, 180 + 45, 0 );
+			cc.FieldOfView = 90.0f;
+			cc.ZFar = 100000.0f;
+			cc.ZNear = 0.1f;
+
+			if ( scene.FindAllWithTag( "map_preview" ).FirstOrDefault() is { } mapPreview )
+			{
+				cc.WorldTransform = mapPreview.WorldTransform;
+			}
+			else if ( scene.GetAllComponents<SpawnPoint>().OrderByDescending( x => x.Priority ).FirstOrDefault()?.GameObject is { } spawnPoint )
+			{
+				cc.WorldTransform = spawnPoint.WorldTransform with { Position = spawnPoint.WorldPosition + new Vector3( 0, 0, 64 ) };
+			}
+			else
+			{
+				Log.Warning( $"No map_preview tag or SpawnPoint found in scene: '{sceneLoader.Path}'.. skipping!" );
+				return false;
+			}
+
+			byte[] bytes;
+			using ( var bitmap = new Bitmap( 1280, 720 ) )
+			{
+				cc.RenderToBitmap( bitmap );
+				bytes = bitmap.ToPng();
+			}
+
+			var path = $"{sceneLoader.RelativePath}.png";
+			fs.WriteAllBytes( path, bytes );
+
+			Log.Info( $"Written {fs.GetFullPath( path )}" );
+		}
+		catch ( Exception ex )
+		{
+			Log.Error( ex, $"Failed to generate thumbnail for scene: '{sceneLoader.Path}'" );
+		}
+		finally
+		{
+			sceneFile?.Destroy();
+			scene?.Destroy();
+
+			// cleanup before we continue
+			GC.Collect();
+			GC.WaitForPendingFinalizers();
+			MainThread.RunQueues();
+		}
+
+		return true;
 	}
 }
 
@@ -121,18 +239,19 @@ class RenderJob
 	public Texture Texture { get; }
 
 	Task _task;
-	readonly string _cacheKey;
+	readonly ThumbnailCache _cache;
 
 	public bool IsFinished => _task is null || _task.IsCompleted;
 
-	public RenderJob( string path, string cacheKey )
+	public RenderJob( string path, ThumbnailCache cache )
 	{
-		_cacheKey = cacheKey;
+		_cache = cache;
 		Path = path;
 
 		using var bitmap = new Bitmap( 256, 256 );
 		bitmap.Clear( Color.Transparent );
 		Texture = bitmap.ToTexture( true );
+		Texture.IsLoaded = false;
 	}
 
 	public void Start()
@@ -142,15 +261,17 @@ class RenderJob
 
 	public async Task Run()
 	{
-		var modelResource = await Model.LoadAsync( Path );
-		if ( !modelResource.IsValid() ) return;
+		try
+		{
+			using var icon = await Model.RenderSpawnIconAsync( Path );
+			if ( icon is null ) return;
 
-		using var bitmap = new Bitmap( 512, 512 );
-		SceneUtility.RenderModelBitmap( modelResource, bitmap );
-
-		using var resized = bitmap.Resize( 256, 256 );
-		Texture.Update( resized );
-
-		FileSystem.Cache.Set( _cacheKey, resized.ToPng() );
+			Texture.Update( icon );
+			_cache.Save( icon );
+		}
+		finally
+		{
+			Texture.IsLoaded = true;
+		}
 	}
 }

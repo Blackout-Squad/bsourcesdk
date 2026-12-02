@@ -31,66 +31,60 @@ internal record BuildResult(
 
 internal class FastPathTestCompiler : IDisposable
 {
-	public string Name { get; }
+	public IReadOnlyList<string> SourceNames { get; }
 
 	public ILHotload Hotload { get; }
-	public CompileGroup Group { get; }
-	public Compiler Compiler { get; }
-	public BaseFileSystem FileSystem { get; }
+	public InMemoryCompiler InMemoryCompiler { get; }
 	public BuildResult? LastResult { get; private set; }
+
+	public Compiler Compiler => InMemoryCompiler.Compiler;
+
+	/// <summary>
+	/// Loads each compiled assembly. Defaults to the default load context.
+	/// </summary>
+	public Func<byte[], Assembly> LoadAssembly
+	{
+		get => InMemoryCompiler.LoadAssembly;
+		init => InMemoryCompiler.LoadAssembly = value;
+	}
 
 	public Compiler.Configuration Config
 	{
-		get => Compiler.GetConfiguration();
-		set => Compiler.SetConfiguration( value );
+		get => InMemoryCompiler.Config;
+		set => InMemoryCompiler.Config = value;
 	}
 
-	public FastPathTestCompiler( string sourceName )
+	public FastPathTestCompiler( params IEnumerable<string> sourceNames )
 	{
-		Name = Path.GetFileNameWithoutExtension( sourceName );
+		SourceNames = [.. sourceNames.Select( Path.GetFileNameWithoutExtension )!];
 
 		Hotload = new ILHotload( "Test" );
-		Group = new CompileGroup( "Test" ) { AllowFastHotload = true };
-		Compiler = new Compiler( Group, Name );
-		Config = new Compiler.Configuration();
-		FileSystem = new MemoryFileSystem();
-
-		Compiler.AddSourceLocation( FileSystem );
-
-		Compiler.AddReference( "Sandbox.Test.Unit" );
+		InMemoryCompiler = new InMemoryCompiler( SourceNames[0] );
 	}
 
 	public async Task<BuildResult> BuildAsync( int version = 1, bool expectNotSupported = false )
 	{
-		var compileSuccessCallback = false;
+		var sources = new Dictionary<string, string>();
 
-		Group.OnCompileSuccess = () => compileSuccessCallback = true;
-
-		var srcFile = new FileInfo( Path.Combine( "data", "code", "fastpath", $"{Name}.{version}.cs" ) );
-
-		await using ( var dstStream = FileSystem.OpenWrite( $"{Name}.cs" ) )
-		await using ( var srcStream = srcFile.OpenRead() )
+		foreach ( string sourceName in SourceNames )
 		{
-			await srcStream.CopyToAsync( dstStream );
+			// Look for the most recent version of the file before or including the specified one
+
+			for ( var fileVersion = version; fileVersion >= 1; fileVersion-- )
+			{
+				var srcFile = new FileInfo( Path.Combine( "data", "code", "fastpath", $"{sourceName}.{fileVersion}.cs" ) );
+
+				if ( !srcFile.Exists ) continue;
+
+				sources[$"{sourceName}.cs"] = await File.ReadAllTextAsync( srcFile.FullName );
+
+				break;
+			}
 		}
 
-		Compiler.MarkForRecompile();
+		InMemoryCompiler.WriteSources( sources );
 
-		Assert.IsTrue( Compiler.NeedsBuild );
-		Assert.IsFalse( compileSuccessCallback );
-
-		await Group.BuildAsync();
-
-		Assert.IsTrue( compileSuccessCallback );
-		Assert.IsFalse( Compiler.NeedsBuild );
-
-		Assert.IsNotNull( Group.BuildResult );
-		Assert.IsTrue( Group.BuildResult.Success, Group.BuildResult.BuildDiagnosticsString() );
-		Assert.AreEqual( Group.BuildResult.Output.Count(), 1 );
-
-		var output = Group.BuildResult.Output.First();
-
-		var asm = Assembly.Load( output.AssemblyData );
+		var asm = (await InMemoryCompiler.BuildAsync()).Assembly;
 
 		var supported = ILHotload.TryFindChangedMethods( LastResult?.Assembly, LastResult?.MethodBodyAssembly, asm,
 			out var changes, out var unexpected, out var hasAttribute );
@@ -153,8 +147,7 @@ internal class FastPathTestCompiler : IDisposable
 
 	public void Dispose()
 	{
-		Compiler.Dispose();
-		Group.Dispose();
+		InMemoryCompiler.Dispose();
 	}
 }
 

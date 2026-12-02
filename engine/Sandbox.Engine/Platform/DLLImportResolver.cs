@@ -23,14 +23,29 @@ internal static class DLLImportResolver
 		if ( assembly.IsDynamic )
 			return;
 
-		// SetDllImportResolver throws if called twice for the same assembly
-		if ( !registeredAssemblies.Add( assembly.FullName ) )
-			return;
+		// AssemblyLoad callbacks can run concurrently. Only one caller should register each name.
+		lock ( registeredAssemblies )
+		{
+			if ( !registeredAssemblies.Add( assembly.FullName ) )
+				return;
+		}
 
 		NativeLibrary.SetDllImportResolver( assembly, ResolveFromNativePath );
 	}
 
+	// The runtime asks once per imported function, and some libraries import thousands of them.
+	private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IntPtr> handles = new();
+
 	private static IntPtr ResolveFromNativePath( string libraryName, Assembly assembly, DllImportSearchPath? searchPath )
+	{
+		if ( handles.TryGetValue( libraryName, out var handle ) ) return handle;
+
+		handle = Load( libraryName );
+		if ( handle != IntPtr.Zero ) handles[libraryName] = handle;
+		return handle;
+	}
+
+	private static IntPtr Load( string libraryName )
 	{
 		// Specifically for fucking steam_api without using a preprocessor if statement on Platform.cs
 		// should try to aim to have one set of "managed" binaries without platform specific variants

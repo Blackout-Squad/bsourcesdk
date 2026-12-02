@@ -15,6 +15,7 @@ native class QLayout as Native.QLayout : QObject
 
 	void setEnabled(bool b);
 	bool isEnabled();
+	bool activate();
 
 	int alignment();
 	void setAlignment( CastTo[Qt::Alignment] int flag );
@@ -26,7 +27,7 @@ native class QLayout as Native.QLayout : QObject
 	}
 }
 
-native enum QBoxLayout::Direction is Editor.BoxLayout.Direction
+native enum QBoxLayout::Direction as Editor.BoxLayout.Direction
 
 native class QBoxLayout as Native.QBoxLayout : QLayout
 {

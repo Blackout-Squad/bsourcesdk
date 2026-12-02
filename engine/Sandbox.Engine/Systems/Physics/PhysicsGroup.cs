@@ -1,4 +1,4 @@
-﻿using NativeEngine;
+using NativeEngine;
 
 namespace Sandbox
 {
@@ -36,7 +36,7 @@ namespace Sandbox
 		/// The world in which this group belongs
 		/// </summary>
 		[ActionGraphInclude]
-		public PhysicsWorld World => native.GetWorld();
+		public PhysicsWorld World => native.GetWorld()?.Owner;
 
 		/// <summary>
 		/// Returns position of the first physics body of this group, or zero vector if it has none.
@@ -218,22 +218,27 @@ namespace Sandbox
 			{
 				var bodyCount = BodyCount;
 				for ( int i = 0; i < bodyCount; ++i )
-					yield return GetBody( i );
+				{
+					if ( GetBody( i ) is { } body )
+						yield return body;
+				}
 			}
 		}
 
 		/// <summary>
-		/// Returns amount of physics bodies that belong to this physics group.
+		/// Returns the number of body slots in this physics group. A removed body leaves its slot empty,
+		/// so the others keep their index and this doesn't shrink.
 		/// </summary>
 		[ActionGraphInclude]
 		public int BodyCount => native.GetBodyCount();
 
 		/// <summary>
 		/// Gets a <see cref="PhysicsBody"/> at given index within this physics group. See <see cref="BodyCount"/>.
+		/// Null for the slot of a body that was removed.
 		/// </summary>
 		/// <param name="groupIndex">Index for the body to look up, in range from 0 to <see cref="BodyCount"/>.</param>
 		[ActionGraphInclude, Pure]
-		public PhysicsBody GetBody( int groupIndex ) => native.GetBodyHandle( groupIndex ); // Throw on OOB
+		public PhysicsBody GetBody( int groupIndex ) => native.GetBodyHandle( groupIndex )?.Owner; // Throw on OOB
 
 		/// <summary>
 		/// Returns a <see cref="PhysicsBody"/> by its <see cref="PhysicsBody.GroupName"/> within this group.
@@ -241,7 +246,7 @@ namespace Sandbox
 		/// <param name="groupName">Name of the physics body to look up.</param>
 		/// <returns>The physics body, or null if body with given name is not found.</returns>
 		[ActionGraphInclude, Pure]
-		public PhysicsBody GetBody( string groupName ) => native.FindBodyByName( groupName );
+		public PhysicsBody GetBody( string groupName ) => native.FindBodyByName( groupName )?.Owner;
 
 		/// <summary>
 		/// Any and all joints that are attached to any body in this group.
@@ -253,15 +258,18 @@ namespace Sandbox
 			{
 				var jointCount = native.GetJointCount();
 				for ( int i = 0; i < jointCount; ++i )
-					yield return native.GetJointHandle( i );
+				{
+					if ( native.GetJointHandle( i )?.Owner is { } joint )
+						yield return joint;
+				}
 			}
 		}
 
 		internal void RemoveJoint( PhysicsJoint joint )
 		{
-			if ( joint.IsValid() )
+			if ( joint.IsValid() && joint._joint is PhysicsJoint3d joint3d )
 			{
-				native.RemoveJoint( joint );
+				native.RemoveJoint( joint3d );
 			}
 		}
 

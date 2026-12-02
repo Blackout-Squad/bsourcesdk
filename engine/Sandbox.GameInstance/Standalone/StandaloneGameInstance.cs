@@ -5,7 +5,7 @@
 /// </summary>
 internal partial class StandaloneGameInstance : GameInstance
 {
-	public StandaloneGameInstance( string ident, GameLoadingFlags flags ) : base( ident, flags )
+	public StandaloneGameInstance( string ident, GameLoadingFlags flags, bool solo ) : base( ident, flags, solo )
 	{
 		this.flags = flags;
 	}
@@ -15,7 +15,8 @@ internal partial class StandaloneGameInstance : GameInstance
 	/// </summary>
 	public override async Task<bool> LoadAsync( PackageLoader.Enroller enroller, CancellationToken token )
 	{
-		var project = Project.AddFromFile( Standalone.GamePath );
+		// The project config was embedded in our executable at export time - assets/ holds only content
+		var project = Project.AddFromEmbeddedConfig( Standalone.ProjectConfigJson, Standalone.GamePath );
 		await Project.SyncWithPackageManager();
 		await Project.CompileAsync();
 		await project.Package.MountAsync();
@@ -25,7 +26,7 @@ internal partial class StandaloneGameInstance : GameInstance
 
 		PackageManager.CmdList();
 
-		Application.GameIdent = Package is null ? Ident : $"{_package.Org.Ident}.{_package.Ident}";
+		Application.GameIdent = Package?.FullIdent ?? Ident;
 		Application.GamePackage = _package;
 
 		{
@@ -33,7 +34,6 @@ internal partial class StandaloneGameInstance : GameInstance
 			{
 				PackageIdent = Package.FullIdent,
 				ContextTag = "gamemenu",
-				AllowLocalPackages = true,
 				CancellationToken = token
 			};
 
@@ -54,17 +54,8 @@ internal partial class StandaloneGameInstance : GameInstance
 		LoadingScreen.Title = $"Loading {Package.Title}";
 		try
 		{
-			// Load the package. Mount it and add it to the file system.
-			// Only load the assemblies inside the package if we're not a developer host
-			// (If we're a develop host we load assemblies from the network table)
-			if ( !enroller.LoadPackage( Package.FullIdent, !IsDeveloperHost ) )
-			{
-				if ( IsDeveloperHost )
-					return true;
-
-				Log.Warning( "There were errors when trying to load the package for the menu" );
-				return false;
-			}
+			// Developer sessions enroll assemblies received from the host.
+			enroller.LoadPackage( Package.FullIdent, !IsDeveloperHost );
 		}
 		catch ( System.Exception e )
 		{
@@ -76,6 +67,8 @@ internal partial class StandaloneGameInstance : GameInstance
 
 		FileSystem.Mounted.Mount( new LocalFileSystem( Standalone.GamePath ) );
 		NativeEngine.FullFileSystem.AddProjectPath( Ident, Standalone.GamePath );
+
+		NativeEngine.g_pResourceSystem.InvalidateDatabase();
 		NativeEngine.g_pResourceSystem.ReloadSymlinkedResidentResources();
 
 		EngineFileSystem.ProjectSettings = activePackage.ProjectSettings;
@@ -112,7 +105,7 @@ internal partial class StandaloneGameInstance : GameInstance
 		_packageAssembly = null;
 
 
-		if ( Package.TryParseIdent( Package.FullIdent, out var ident ) )
+		if ( Package.TryParseIdentParts( Package.FullIdent, out var ident ) )
 		{
 			var loaded = enroller.FindAssembly( Package, $"package.{ident.org}.{ident.package}" );
 			if ( loaded is not null )
@@ -120,6 +113,9 @@ internal partial class StandaloneGameInstance : GameInstance
 				_packageAssembly = loaded.Assembly;
 			}
 		}
+
+		// Its code and content are in, so its own loading screen can cover the rest
+		StandaloneLoadingScene.Path = Package.GetMeta<string>( "LoadingScene", null );
 
 		return true;
 	}

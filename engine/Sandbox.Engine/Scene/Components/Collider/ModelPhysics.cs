@@ -175,7 +175,7 @@ public sealed partial class ModelPhysics : Component, IScenePhysicsEvents, IHasM
 				if ( !rb.IsValid() ) continue;
 
 				mass += rb.Mass;
-				center += rb.Mass * world.PointToWorld( rb.MassCenter );
+				center += rb.Mass * rb.WorldTransform.PointToWorld( rb.MassCenter );
 			}
 
 			return mass > 0.0f ? center / mass : world.Position;
@@ -221,8 +221,9 @@ public sealed partial class ModelPhysics : Component, IScenePhysicsEvents, IHasM
 
 		var world = WorldTransform;
 
-		foreach ( var body in Bodies )
+		for ( var i = 0; i < Bodies.Count; i++ )
 		{
+			var body = Bodies[i];
 			var rb = body.Component;
 			if ( !rb.IsValid() )
 				continue;
@@ -264,8 +265,9 @@ public sealed partial class ModelPhysics : Component, IScenePhysicsEvents, IHasM
 		if ( !so.IsValid() )
 			return;
 
-		foreach ( var body in Bodies )
+		for ( var i = 0; i < Bodies.Count; i++ )
 		{
+			var body = Bodies[i];
 			if ( !body.Component.IsValid() )
 				continue;
 
@@ -285,20 +287,49 @@ public sealed partial class ModelPhysics : Component, IScenePhysicsEvents, IHasM
 	/// </summary>
 	private void UpdateJointScale()
 	{
-		foreach ( var joint in Joints )
+		// Runs every fixed update for every ragdoll - only touch the native joints when a scale actually changed
+		if ( _appliedJointScales is null || _appliedJointScales.Length != Joints.Count * 2 )
 		{
+			_appliedJointScales = new float[Joints.Count * 2];
+			_appliedJoints = new PhysicsJoint[Joints.Count];
+		}
+
+		for ( int i = 0; i < Joints.Count; i++ )
+		{
+			var joint = Joints[i];
 			if ( !joint.Component.IsValid() )
 				continue;
 
-			var point1 = joint.Component.Point1;
-			point1.LocalPosition = joint.LocalFrame1.Position * joint.Component.WorldTransform.UniformScale;
-			joint.Component.Point1 = point1;
+			// A re-created native joint starts from unscaled anchors again
+			if ( joint.Component.NativeJoint != _appliedJoints[i] )
+			{
+				_appliedJoints[i] = joint.Component.NativeJoint;
+				_appliedJointScales[i * 2] = float.NaN;
+				_appliedJointScales[i * 2 + 1] = float.NaN;
+			}
 
-			var point2 = joint.Component.Point2;
-			point2.LocalPosition = joint.LocalFrame2.Position * joint.Component.Body.WorldTransform.UniformScale;
-			joint.Component.Point2 = point2;
+			var scale1 = joint.Component.WorldTransform.UniformScale;
+			if ( scale1 != _appliedJointScales[i * 2] )
+			{
+				var point1 = joint.Component.Point1;
+				point1.LocalPosition = joint.LocalFrame1.Position * scale1;
+				joint.Component.Point1 = point1;
+				_appliedJointScales[i * 2] = scale1;
+			}
+
+			var scale2 = joint.Component.Body.WorldTransform.UniformScale;
+			if ( scale2 != _appliedJointScales[i * 2 + 1] )
+			{
+				var point2 = joint.Component.Point2;
+				point2.LocalPosition = joint.LocalFrame2.Position * scale2;
+				joint.Component.Point2 = point2;
+				_appliedJointScales[i * 2 + 1] = scale2;
+			}
 		}
 	}
+
+	float[] _appliedJointScales;
+	PhysicsJoint[] _appliedJoints;
 
 	/// <summary>
 	/// Put all bodies to sleep.
@@ -452,31 +483,21 @@ public sealed partial class ModelPhysics : Component, IScenePhysicsEvents, IHasM
 		if ( _rendererBonePosition is null || _rendererBoneVelocity is null )
 			return;
 
-		var boneObjects = Model.CreateBoneObjects( GameObject );
-
-		foreach ( var pair in boneObjects )
+		foreach ( var body in Bodies )
 		{
-			if ( pair.Key is null )
+			var rb = body.Component;
+			if ( !rb.IsValid() )
 				continue;
 
-			if ( !pair.Value.IsValid() )
+			if ( body.Bone < 0 || body.Bone >= _rendererBonePosition.Length || body.Bone >= _rendererBoneVelocity.Length )
 				continue;
 
-			if ( _rendererBonePosition.Length <= pair.Key.Index )
-				continue;
+			var tx = _rendererBonePosition[body.Bone];
+			var vl = _rendererBoneVelocity[body.Bone];
 
-			if ( _rendererBoneVelocity.Length <= pair.Key.Index )
-				continue;
-
-			var tx = _rendererBonePosition[pair.Key.Index];
-			var vl = _rendererBoneVelocity[pair.Key.Index];
-
-			if ( pair.Value.GetComponent<Rigidbody>() is { } body )
-			{
-				body.WorldTransform = tx;
-				body.Velocity = vl.Linear;
-				body.AngularVelocity = vl.Angular;
-			}
+			rb.WorldTransform = tx;
+			rb.Velocity = vl.Linear;
+			rb.AngularVelocity = vl.Angular;
 		}
 
 		_rendererBoneVelocity = default;

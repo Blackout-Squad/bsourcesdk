@@ -40,17 +40,29 @@ public class ProjectConfig : IBlowoutXProjectInfo
 	/// The human readable title, for example "Sandbox", "Counter-Strike"
 	/// </summary>
 	[Display( GroupName = "Setup", Order = -100, Name = "Title", Description = "The human readable title, for example \"Sandbox\", \"Counter - Strike\"" )]
-	[MaxLength( 32 )]
+	[MaxLength( 64 )]
 	[DataMember]
 	[MinLength( 3 )]
 	public string Title { get; set; }
 
 	/// <summary>
-	/// The type of addon. Current valid values are "game"
+	/// The project type can be game, map, menu, tool, library, addon, mount or content. Addons are content only; mounts
+	/// are local code that registers game mounts.
+	/// Menus load automatically on clients and in editor contexts; tools load only in editor contexts.
 	/// </summary>
 	[DataMember]
 	[Display( GroupName = "Setup", Order = -90, Name = "Addon Type", Description = "Don't change this for christ's sake" )]
 	public string Type { get; set; }
+
+	/// <summary>
+	/// Whether this project type loads in the specified engine environment.
+	/// </summary>
+	internal bool ShouldLoad( bool isEditor, bool isHeadless ) => Type switch
+	{
+		"tool" => isEditor,
+		"menu" => isEditor || !isHeadless,
+		_ => true
+	};
 
 	/// <summary>
 	/// The ident of the org that owns this addon. For example "facepunch", "valve".
@@ -61,13 +73,21 @@ public class ProjectConfig : IBlowoutXProjectInfo
 	public string Org { get; set; }
 
 	/// <summary>
+	/// Optional organization display name for local packages. Falls back to <see cref="Org"/> when blank.
+	/// Published packages use their organization's title from the backend.
+	/// </summary>
+	[Display( GroupName = "Setup", Order = -100, Name = "Organization Title", Description = "Display name for local packages. Defaults to the organization ident." )]
+	[DataMember]
+	public string OrgTitle { get; set; }
+
+	/// <summary>
 	/// The ident of this addon. For example "sandbox", "cs" or "dm98"
 	/// </summary>
 	[Display( GroupName = "Setup", Order = -100, Name = "Package Ident", Description = "The ident of this addon. A short name with no special characters." )]
 	[MaxLength( 64 )]
 	[MinLength( 2 )]
 	[DataMember]
-	[RegularExpression( @"^[a-z0-9_\-]+$", ErrorMessage = "Lower case letters and underscores, no spaces or other special characters" )]
+	[RegularExpression( @"^[a-z0-9_\-]+$", ErrorMessage = "Lower case letters, numbers, dashes and underscores, no spaces or other special characters" )]
 	public string Ident { get; set; }
 
 	/// <summary>
@@ -101,10 +121,19 @@ public class ProjectConfig : IBlowoutXProjectInfo
 	public bool IncludeSourceFiles { get; set; }
 
 	/// <summary>
-	/// A list of paths in which to look for extra assets to upload with the addon. Note that compiled asset files are automatically included.
+	/// Paths and wildcard patterns for files to always publish. Matching assets and their dependencies are included
+	/// even when PublishUsedAssetsOnly is enabled. Matching loose files are included unchanged.
 	/// </summary>
 	[DataMember]
 	public string Resources { get; set; }
+
+	/// <summary>
+	/// Publish assets referenced by configured scenes and project settings, assets in the Resources folder at the
+	/// root of each asset directory, explicit Resources patterns, and their dependencies. Code is not scanned.
+	/// Enabled for new games; existing projects continue publishing all assets until they opt in.
+	/// </summary>
+	[DataMember]
+	public bool PublishUsedAssetsOnly { get; set; }
 
 	/// <summary>
 	/// A list of packages that this package depends on. These should be installed alongside this package.
@@ -158,11 +187,30 @@ public class ProjectConfig : IBlowoutXProjectInfo
 	public bool IsStandaloneOnly { get; set; }
 
 	/// <summary>
+	/// Shared preferences for agent instructions and local editor automation.
+	/// </summary>
+	[Hide]
+	[DataMember]
+	public ProjectAISettings AI { get; set; } = new();
+
+	/// <summary>
 	/// Custom key-value storage for this project.
 	/// </summary>
 	[Hide]
 	[DataMember]
 	public Dictionary<string, object> Metadata { get; set; } = new();
+
+	/// <summary>
+	/// BlowoutTeamSoft: DataContractSerializer (.bxproj) skips constructors and initializers, restore the defaults
+	/// of anything the file didn't have.
+	/// </summary>
+	[OnDeserialized]
+	private void OnXmlDeserialized( StreamingContext context )
+	{
+		AI ??= new();
+		Metadata ??= new();
+		SdkCoreDefinition ??= "bin/sdk/core.bsdef";
+	}
 
 	public override string ToString() => FullIdent;
 
@@ -177,7 +225,9 @@ public class ProjectConfig : IBlowoutXProjectInfo
 		Ident ??= Directory.Name.ToLower();
 		PackageReferences ??= new List<string>();
 
-		if ( Type == "map" ) Type = "content";
+		// Older map projects were content collections without a launchable asset.
+		if ( Type == "map" && string.IsNullOrWhiteSpace( GetMetaOrDefault<string>( "PrimaryAsset", null ) ) )
+			Type = "content";
 	}
 
 	internal bool Upgrade()

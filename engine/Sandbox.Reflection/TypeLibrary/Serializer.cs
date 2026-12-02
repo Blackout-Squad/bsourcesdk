@@ -8,6 +8,21 @@ public partial class TypeLibrary
 {
 	BytePack bytePack;
 
+	/// <summary>
+	/// Prepare an independent serializer on the owning thread. It has no callbacks into the
+	/// library, so a worker can use it even while the library is being rebuilt by hotload.
+	/// Callers must supply every runtime type and only serialize detached data.
+	/// </summary>
+	internal BytePack CreateDetachedSerializer( params Type[] types )
+	{
+		var result = new BytePack();
+		foreach ( var type in types )
+		{
+			result.Add( TryCreatePackerFor( type ) ?? throw new NotSupportedException( $"Unhandled type {type}" ) );
+		}
+		return result;
+	}
+
 	void InitBytePack()
 	{
 		bytePack?.Dispose();
@@ -39,7 +54,7 @@ public partial class TypeLibrary
 	/// </summary>
 	public T FromBytes<T>( byte[] data )
 	{
-		return (T)bytePack.Deserialize( data );
+		return bytePack.Deserialize<T>( data );
 	}
 
 	/// <summary>
@@ -48,7 +63,7 @@ public partial class TypeLibrary
 	/// </summary>
 	public T FromBytes<T>( ReadOnlySpan<byte> data )
 	{
-		return (T)bytePack.Deserialize( data );
+		return bytePack.Deserialize<T>( data );
 	}
 
 	/// <summary>
@@ -57,7 +72,7 @@ public partial class TypeLibrary
 	/// </summary>
 	public T FromBytes<T>( ref ByteStream bs )
 	{
-		return (T)bytePack.Deserialize( ref bs );
+		return bytePack.Deserialize<T>( ref bs );
 	}
 
 	private BytePack.Packer TryCreatePackerFor( Type type )
@@ -76,7 +91,12 @@ public partial class TypeLibrary
 		{
 			if ( type.IsAssignableTo( typeof( ISerializer ) ) )
 			{
-				var packerType = typeof( SerializerPacker<> ).MakeGenericType( type );
+				var packerType = typeof( SerializerPacker<,> ).MakeGenericType( type, GetSerializerReadType( type ) );
+				return (BytePack.Packer)Activator.CreateInstance( packerType, new object[] { t } );
+			}
+			else if ( StructPacker.CanPack( type ) )
+			{
+				var packerType = typeof( StructPacker<> ).MakeGenericType( type );
 				return (BytePack.Packer)Activator.CreateInstance( packerType, new object[] { t } );
 			}
 			else
@@ -85,6 +105,22 @@ public partial class TypeLibrary
 				return (BytePack.Packer)Activator.CreateInstance( packerType, new object[] { t } );
 			}
 		}
+	}
+
+	private static Type GetSerializerReadType( Type type )
+	{
+		// Use the actual reader implementation, including explicit reimplementations.
+		// An inherited reader can resolve any instance of the type that declares it.
+		var map = type.GetInterfaceMap( typeof( ISerializer ) );
+		for ( var i = 0; i < map.InterfaceMethods.Length; i++ )
+		{
+			if ( map.InterfaceMethods[i].Name == nameof( ISerializer.BytePackRead ) )
+			{
+				return map.TargetMethods[i].DeclaringType;
+			}
+		}
+
+		throw new InvalidOperationException( $"No BytePack reader found for {type}." );
 	}
 
 	private BytePack.Packer TryCreatePackerFor( int type )
@@ -100,7 +136,7 @@ public partial class TypeLibrary
 	}
 }
 
-file class ValuePacker<T> : Packer where T : unmanaged
+file class ValuePacker<T> : Packer, IValuePacker<T> where T : unmanaged
 {
 	public override Type TargetType => typeof( T );
 	internal override Identifier Header => Identifier.Runtime;
@@ -124,17 +160,25 @@ file class ValuePacker<T> : Packer where T : unmanaged
 		bs.Write( (T)obj );
 	}
 
-	public override object Read( ref ByteStream bs )
+	void IValuePacker<T>.Write( ref ByteStream bs, T value )
+	{
+		bs.Write( value );
+	}
+
+	public override object Read( ref ByteStream bs, int depth )
 	{
 		return bs.Read<T>();
 	}
+
+	T IValuePacker<T>.Read( ref ByteStream bs ) => bs.Read<T>();
 }
 
 /// <summary>
 /// A packer that handles serialization and deserialization for implementations of <see cref="ISerializer"/>.
 /// </summary>
-/// <typeparam name="T"></typeparam>
-file class SerializerPacker<T> : Packer where T : ISerializer
+/// <typeparam name="T">The serialized runtime type.</typeparam>
+/// <typeparam name="TResult">The type declaring the reader implementation.</typeparam>
+file class SerializerPacker<T, TResult> : Packer where T : ISerializer
 {
 	static Logger log = new Logger( $"SerializerPacker<{typeof( T )}>" );
 
@@ -174,12 +218,13 @@ file class SerializerPacker<T> : Packer where T : ISerializer
 	/// Read an object from the <see cref="ByteStream"/> through the implementation of <see cref="ISerializer.BytePackRead"/> for this type.
 	/// </summary>
 	/// <param name="bs"></param>
+	/// <param name="depth"></param>
 	/// <returns></returns>
-	public override object Read( ref ByteStream bs )
+	public override object Read( ref ByteStream bs, int depth )
 	{
 		try
 		{
-			return (T)T.BytePackRead( ref bs, TargetType );
+			return (TResult)T.BytePackRead( ref bs, TargetType );
 		}
 		catch ( System.Exception e )
 		{
@@ -267,13 +312,13 @@ file class TypePacker<T> : Packer where T : new()
 		}
 	}
 
-	public override object Read( ref ByteStream bs )
+	public override object Read( ref ByteStream bs, int depth )
 	{
 		object t = new T();
 
 		foreach ( var member in members )
 		{
-			var value = Deserialize( ref bs );
+			var value = Deserialize( ref bs, depth + 1 );
 
 			switch ( member )
 			{
@@ -292,4 +337,148 @@ file class TypePacker<T> : Packer where T : new()
 
 		return t;
 	}
+}
+
+file static class StructPacker
+{
+	public const BindingFlags Fields = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+	/// <summary>
+	/// A struct whose fields can all be generic arguments. Pointers and ref structs stay on the reflection packer.
+	/// </summary>
+	public static bool CanPack( Type type )
+	{
+		if ( !type.IsValueType || type.IsByRefLike || Nullable.GetUnderlyingType( type ) is not null )
+			return false;
+
+		return type.GetFields( Fields ).All( x => !x.FieldType.IsPointer && !x.FieldType.IsFunctionPointer && !x.FieldType.IsByRefLike && !x.FieldType.IsByRef );
+	}
+}
+
+/// <summary>
+/// Packs a struct field by field like <see cref="TypePacker{T}"/>, with the same bytes, but through compiled
+/// accessors so neither the struct nor its fields are boxed.
+/// </summary>
+file sealed class StructPacker<T> : Packer, IValuePacker<T> where T : struct
+{
+	public override Type TargetType => typeof( T );
+	internal override Identifier Header => Identifier.Runtime;
+	internal override int TypeIdentifier => ident;
+
+	readonly int ident;
+	readonly StructField<T>[] fields;
+
+	public StructPacker( TypeDescription ts )
+	{
+		ident = ts.Identity;
+		fields = StructFields<T>.All;
+	}
+
+	public override void WriteTypeIdentifier( ref ByteStream bs, Type targetType )
+	{
+		bs.Write( Header );
+		bs.Write( TypeIdentifier );
+	}
+
+	public override void Write( ref ByteStream bs, object obj )
+	{
+		// A struct can only lead back to itself through a box
+		var visited = _visited.Value!;
+		if ( !visited.Add( obj ) )
+			throw new SerializationException( $"Cycle detected when serializing {typeof( T ).Name}" );
+
+		try
+		{
+			var value = (T)obj;
+			WriteFields( ref bs, ref value );
+		}
+		finally
+		{
+			visited.Remove( obj );
+		}
+	}
+
+	void IValuePacker<T>.Write( ref ByteStream bs, T value ) => WriteFields( ref bs, ref value );
+
+	void WriteFields( ref ByteStream bs, ref T value )
+	{
+		foreach ( var field in fields )
+		{
+			field.Write( this, ref bs, ref value );
+		}
+	}
+
+	public override object Read( ref ByteStream bs, int depth ) => ReadFields( ref bs, depth );
+
+	T IValuePacker<T>.Read( ref ByteStream bs ) => ReadFields( ref bs, 0 );
+
+	T IValuePacker<T>.Read( ref ByteStream bs, int depth ) => ReadFields( ref bs, depth );
+
+	T ReadFields( ref ByteStream bs, int depth )
+	{
+		var value = new T();
+
+		foreach ( var field in fields )
+		{
+			field.Read( this, ref bs, ref value, depth + 1 );
+		}
+
+		return value;
+	}
+}
+
+/// <summary>
+/// A struct's compiled field accessors. They only depend on the type, so every BytePack rebuild reuses them.
+/// </summary>
+file static class StructFields<T> where T : struct
+{
+	public static readonly StructField<T>[] All = typeof( T ).GetFields( StructPacker.Fields )
+		.OrderByDescending( x => x.Name )
+		.ThenBy( x => x.DeclaringType!.Name )
+		.Select( StructField<T>.Create )
+		.ToArray();
+}
+
+file abstract class StructField<T> where T : struct
+{
+	public abstract void Write( Packer packer, ref ByteStream bs, ref T value );
+	public abstract void Read( Packer packer, ref ByteStream bs, ref T value, int depth );
+
+	public static StructField<T> Create( FieldInfo field )
+	{
+		var type = typeof( StructField<,> ).MakeGenericType( typeof( T ), field.FieldType );
+		return (StructField<T>)Activator.CreateInstance( type, field );
+	}
+}
+
+file sealed class StructField<T, TField> : StructField<T> where T : struct
+{
+	delegate TField Getter( ref T target );
+	delegate void Setter( ref T target, TField value );
+
+	readonly Getter _get;
+	readonly Setter _set;
+
+	public StructField( FieldInfo field )
+	{
+		// IL rather than expression trees, which can't assign readonly fields
+		var get = new System.Reflection.Emit.DynamicMethod( $"get_{field.Name}", typeof( TField ), [typeof( T ).MakeByRefType()], true );
+		var il = get.GetILGenerator();
+		il.Emit( System.Reflection.Emit.OpCodes.Ldarg_0 );
+		il.Emit( System.Reflection.Emit.OpCodes.Ldfld, field );
+		il.Emit( System.Reflection.Emit.OpCodes.Ret );
+		_get = get.CreateDelegate<Getter>();
+
+		var set = new System.Reflection.Emit.DynamicMethod( $"set_{field.Name}", typeof( void ), [typeof( T ).MakeByRefType(), typeof( TField )], true );
+		il = set.GetILGenerator();
+		il.Emit( System.Reflection.Emit.OpCodes.Ldarg_0 );
+		il.Emit( System.Reflection.Emit.OpCodes.Ldarg_1 );
+		il.Emit( System.Reflection.Emit.OpCodes.Stfld, field );
+		il.Emit( System.Reflection.Emit.OpCodes.Ret );
+		_set = set.CreateDelegate<Setter>();
+	}
+
+	public override void Write( Packer packer, ref ByteStream bs, ref T value ) => packer.SerializeValue( ref bs, _get( ref value ) );
+
+	public override void Read( Packer packer, ref ByteStream bs, ref T value, int depth ) => _set( ref value, packer.DeserializeValue<TField>( ref bs, depth ) );
 }

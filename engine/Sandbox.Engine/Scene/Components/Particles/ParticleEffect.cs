@@ -133,6 +133,28 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	public ParticleFloat Roll { get; set; } = 0.0f;
 
 	/// <summary>
+	/// Pitch given to each particle when it is emitted, added to <see cref="Pitch"/>.
+	/// </summary>
+	[Property, Feature( "Rotation" ), Title( "Initial Pitch" )]
+	public ParticleFloat InitialPitch { get; set; } = 0.0f;
+
+	/// <summary>
+	/// Yaw given to each particle when it is emitted, added to <see cref="Yaw"/>.
+	/// </summary>
+	[Property, Feature( "Rotation" ), Title( "Initial Yaw" )]
+	public ParticleFloat InitialYaw { get; set; } = 0.0f;
+
+	/// <summary>
+	/// Roll given to each particle when it is emitted, added to <see cref="Roll"/>.
+	/// </summary>
+	[Property, Feature( "Rotation" ), Title( "Initial Roll" )]
+	public ParticleFloat InitialRoll { get; set; } = 0.0f;
+
+	/// <summary>Pitch, yaw and roll angular velocity in degrees per second, integrated over the particle's life.</summary>
+	[Property, Feature( "Rotation" )]
+	public ParticleVector3 AngularVelocity { get; set; }
+
+	/// <summary>
 	/// Enables or disables color application for particles.
 	/// </summary>
 	[Property, FeatureEnabled( "Color", Icon = "color_lens", Description = "The visual properties of each particle" )]
@@ -179,6 +201,12 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	/// </summary>
 	[Property, Feature( "Shape" )]
 	public ParticleFloat Scale { get; set; } = 1.0f;
+
+	/// <summary>
+	/// Scale given to each particle when it is emitted, multiplied with <see cref="Scale"/>.
+	/// </summary>
+	[Property, Feature( "Shape" ), Title( "Initial Scale" )]
+	public ParticleFloat InitialScale { get; set; } = 1.0f;
 
 	/// <summary>
 	/// The stretch factor of particles, affecting their aspect ratio.
@@ -305,6 +333,13 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	public bool SnapToFrame { get; set; } = false;
 
 	/// <summary>
+	/// Scale the sequence speed by the particle's lifetime, so at a <see cref="SequenceSpeed"/> of 1
+	/// a non-looping sequence finishes exactly as the particle dies, however long it lives.
+	/// </summary>
+	[Property, Feature( "SheetSequence" ), Title( "Fit To Lifetime" )]
+	public bool SequenceFitToLifetime { get; set; } = false;
+
+	/// <summary>
 	/// Enables or disables the use of prefabs for particles.
 	/// </summary>
 	[Property, FeatureEnabled( "Prefab", Icon = "widgets", Description = "Attach a prefab to a particle" )]
@@ -366,6 +401,10 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	[Property]
 	public Action<Particle> OnParticleCreated { get; set; }
 
+	// Keep renderer and controller subscriptions separate from the serialized callback properties.
+	internal event Action<Particle> ParticleCreated;
+	internal event Action<Particle> ParticleDestroyed;
+
 	/// <summary>
 	/// Active particles in the effect.
 	/// Active particles are those currently being simulated and rendered.
@@ -401,9 +440,11 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	// The skinned models our live particles are following, ref-counted so PreStep knows exactly which
 	// snapshots to prime and when nobody needs them anymore. Empty == nothing follows a bone == zero cost.
 	// The bone transforms live on each renderer's shared snapshot; particles hold their own handle + index.
-	readonly Dictionary<SkinnedModelRenderer, int> _boneTargets = new();
+	// Null until the first particle follows a bone.
+	Dictionary<SkinnedModelRenderer, int> _boneTargets;
 
-	ConcurrentQueue<Particle> deleteList = new ConcurrentQueue<Particle>();
+	// Main thread only: particles flagged IsDead during the parallel update, released in PostStep.
+	List<(Particle particle, uint generation)> _deadParticles;
 
 	/// <summary>
 	/// Called before the particles are stepped.
@@ -439,7 +480,8 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 
 	Color ITintable.Color { get => Tint; set => Tint = value; }
 
-	List<GameObject> _spawnedGameObjects = new();
+	// Editor-only follower/collision prefabs to clean up in Clear(). Null until the first one spawns.
+	List<GameObject> _spawnedGameObjects;
 
 	public enum SimulationSpace
 	{
@@ -471,21 +513,27 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 
 	public void Clear()
 	{
+		// Callbacks can terminate other particles from the snapshot.
 		foreach ( var p in Particles.ToArray() )
 		{
-			Terminate( p );
+			if ( Particles.Contains( p ) )
+				Terminate( p );
 		}
 
 		Particles.Clear();
-		DelayedParticles.Clear();
-		_boneTargets.Clear();
 
-		foreach ( var go in _spawnedGameObjects )
+		DelayedParticles.Clear();
+		_boneTargets?.Clear();
+
+		if ( _spawnedGameObjects is not null )
 		{
-			if ( !go.IsValid() ) continue;
-			go.Destroy();
+			foreach ( var go in _spawnedGameObjects )
+			{
+				if ( !go.IsValid() ) continue;
+				go.Destroy();
+			}
+			_spawnedGameObjects.Clear();
 		}
-		_spawnedGameObjects.Clear();
 	}
 
 	public void ResetEmitters()
@@ -500,12 +548,13 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	bool _parentMoved;
 	Transform _worldTx;
 	Vector3 _worldForce;
+	bool _spin;
 
 	internal void UpdateParticle( int index )
 	{
 		var p = Particles[index];
 
-		// keep updating deathtime, incase we're in the editor and they're changing shit
+		// Re-evaluate each step to support live edits and frame-based randomness.
 		p.DeathTime = p.BornTime + Lifetime.Evaluate( p.Rand( 155, 100 ), p.Rand( 145, 100 ) );
 
 		float delta = MathX.Remap( p.BornTime + p.Age, p.BornTime, p.DeathTime );
@@ -586,18 +635,18 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 			var friction = Friction.Evaluate( p, 7579 );
 			var bumpiness = Bumpiness.Evaluate( p, 2380 );
 			var push = PushStrength.Evaluate( p, 5281 );
-			var die = DieOnCollisionChance.Evaluate( p, 4582 ) > Random.Shared.Float( 0, 1 );
+			var die = DieOnCollisionChance.Evaluate( p, 4582 ) > ParticleRandom.Shared.Float( 0, 1 );
 			var radius = MathF.Max( 0.01f, CollisionRadius );
 
 			if ( Scene.IsEditor ) push = 0;
 
 			var hitTime = Time.Now - p.HitTime;
 
-			var collided = p.MoveWithCollision( bounce, friction, bumpiness, push, die, timeScale, radius, _trace, DeferredParticleForces );
+			var collided = p.MoveWithCollision( bounce, friction, bumpiness, push, die, timeScale, radius, _trace, push != 0 ? LazyInitializer.EnsureInitialized( ref _deferredForces ) : null );
 
-			if ( collided && hitTime > 0.3f && UsePrefabFeature && CollisionPrefabChance.Evaluate( delta, Random.Shared.Float( 0, 1 ) ) > Random.Shared.Float( 0, 1 ) )
+			if ( collided && hitTime > 0.3f && UsePrefabFeature && CollisionPrefabChance.Evaluate( delta, ParticleRandom.Shared.Float( 0, 1 ) ) > ParticleRandom.Shared.Float( 0, 1 ) )
 			{
-				var prefabSource = Random.Shared.FromList( CollisionPrefab );
+				var prefabSource = ParticleRandom.Shared.FromList( CollisionPrefab );
 				if ( prefabSource is not null )
 				{
 					Rotation angle = p.Angles;
@@ -607,14 +656,14 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 					{
 						angle = Rotation.LookAt( p.HitNormal, p.Angles.Forward );
 
-						var rot = CollisionPrefabRotation.Evaluate( delta, Random.Shared.Float( 0, 1 ) );
+						var rot = CollisionPrefabRotation.Evaluate( delta, ParticleRandom.Shared.Float( 0, 1 ) );
 						angle = Rotation.FromYaw( rot ) * angle;
 
 						position = p.HitPos;
 					}
 
 					// Queue the collision prefabs to spawn on the main thread
-					ParticleCollisionPrefabs.Add( new( prefabSource, position, angle ) );
+					LazyInitializer.EnsureInitialized( ref _collisionPrefabs ).Add( new( prefabSource, position, angle ) );
 				}
 			}
 		}
@@ -638,7 +687,7 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 
 		if ( ApplyShape )
 		{
-			p.Size = Scale.Evaluate( p, 6211 );
+			p.Size = p.StartScale * Scale.Evaluate( p, 6211 );
 
 			var aspect = Stretch.Evaluate( p, 62415 );
 			if ( aspect < 0 )
@@ -653,21 +702,34 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 
 		if ( ApplyRotation )
 		{
-			p.Angles.pitch = Pitch.Evaluate( p, 2363 );
-			p.Angles.yaw = Yaw.Evaluate( p, 8762 );
-			p.Angles.roll = Roll.Evaluate( p, 3675 );
+			if ( _spin )
+			{
+				var spin = AngularVelocity.Evaluate( p, 6283 ) * timeScale;
+				p.StartAngles += new Angles( spin.x, spin.y, spin.z );
+			}
+
+			p.Angles.pitch = p.StartAngles.pitch + Pitch.Evaluate( p, 2363 );
+			p.Angles.yaw = p.StartAngles.yaw + Yaw.Evaluate( p, 8762 );
+			p.Angles.roll = p.StartAngles.roll + Roll.Evaluate( p, 3675 );
 		}
 
 		if ( SheetSequence )
 		{
 			p.SequenceTime.x = SequenceTime.Evaluate( p, 7234 );
-			p.SequenceTime.y += SequenceSpeed.Evaluate( p, 1351 ) * timeScale;
+
+			var sequenceSpeed = SequenceSpeed.Evaluate( p, 1351 ) * timeScale;
+
+			// LifeTimeRemaining is DeathTime - BornTime, the particle's total lifetime
+			if ( SequenceFitToLifetime && p.LifeTimeRemaining > 0.0f )
+				sequenceSpeed /= p.LifeTimeRemaining;
+
+			p.SequenceTime.y += sequenceSpeed;
 			p.Sequence = (int)SequenceId.Evaluate( p, 1051 );
 		}
 
 		if ( delta >= 1.0f )
 		{
-			deleteList.Enqueue( p );
+			p.IsDead = true;
 
 			if ( p.hasUpdated )
 			{
@@ -691,18 +753,23 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 			p.Follower.WorldTransform = new Transform( p.Position, p.Angles, p.Follower.WorldScale );
 		}
 
-		var distanceFromOrigin = (long)Vector3.DistanceBetween( _worldTx.Position, p.Position );
+		InterlockedMax( ref _maxDistance, (long)Vector3.DistanceBetween( _worldTx.Position, p.Position ) );
+		InterlockedMax( ref _maxSize, (long)float.Max( p.Size.x, p.Size.y ) );
+	}
 
-		if ( Interlocked.Read( ref _maxDistance ) <= distanceFromOrigin )
+	/// <summary>
+	/// Raises <paramref name="target"/> to <paramref name="value"/> if it's larger, safe across worker threads.
+	/// </summary>
+	internal static void InterlockedMax( ref long target, long value )
+	{
+		var current = Volatile.Read( ref target );
+		while ( current < value )
 		{
-			Interlocked.Exchange( ref _maxDistance, distanceFromOrigin );
-		}
+			var previous = Interlocked.CompareExchange( ref target, value, current );
+			if ( previous == current )
+				return;
 
-		var size = (long)float.Max( p.Size.x, p.Size.y );
-
-		if ( Interlocked.Read( ref _maxSize ) <= size )
-		{
-			Interlocked.Exchange( ref _maxSize, size );
+			current = previous;
 		}
 	}
 
@@ -710,7 +777,7 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	{
 		PreStep( timeDelta );
 
-		System.Threading.Tasks.Parallel.For( 0, Particles.Count, UpdateParticle );
+		JobDispatcher.For( Particles.Count, this, static ( effect, i ) => effect.UpdateParticle( i ) );
 		PostStep();
 	}
 
@@ -752,6 +819,8 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 		if ( ForceSpace == SimulationSpace.Local )
 			_worldForce = _worldTx.Rotation * ForceDirection;
 
+		_spin = !AngularVelocity.IsNearlyZero();
+
 		Vector3 lastPos = lastTransform.Position;
 		Transform deltaTransform = _worldTx.ToLocal( lastTransform );
 
@@ -768,9 +837,49 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 
 	internal void PostStep()
 	{
-		while ( deleteList.TryDequeue( out var delete ) )
+		// Callbacks and follower destruction can inspect or mutate Particles while a particle is released.
+		// Keep the old per-particle removal order in that case; otherwise compact in one pass.
+		bool needsIndividualRemoval = OnParticleDestroyed is not null || ParticleDestroyed is not null;
+		foreach ( var p in Particles )
 		{
-			Terminate( delete );
+			if ( !p.IsDead ) continue;
+			(_deadParticles ??= new()).Add( (p, p.Generation) );
+			needsIndividualRemoval |= p.hasUpdated || p.Follower.IsValid();
+		}
+
+		if ( _deadParticles is { Count: > 0 } deadParticles )
+		{
+			// A callback can recursively step this effect; give that step its own buffer.
+			_deadParticles = null;
+			try
+			{
+				if ( needsIndividualRemoval )
+				{
+					foreach ( var (p, generation) in deadParticles )
+					{
+						// A callback may have already terminated and even reused this particle.
+						if ( p.Generation == generation && p.IsDead && !p.IsReleased )
+							Terminate( p );
+					}
+				}
+				else
+				{
+					int write = 0;
+					for ( int read = 0; read < Particles.Count; read++ )
+					{
+						var p = Particles[read];
+						if ( !p.IsDead ) Particles[write++] = p;
+					}
+					Particles.RemoveRange( write, Particles.Count - write );
+					foreach ( var (p, _) in deadParticles )
+						ReleaseParticle( p );
+				}
+			}
+			finally
+			{
+				deadParticles.Clear();
+				_deadParticles ??= deadParticles;
+			}
 		}
 
 		ParticleBounds = BBox.FromPositionAndSize( _worldTx.Position, _maxDistance * 2.0f );
@@ -784,7 +893,7 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	[Obsolete( "Pass in a delta" )]
 	public Particle Emit( Vector3 position )
 	{
-		return Emit( position, Random.Shared.Float( 0, 1 ) );
+		return Emit( position, ParticleRandom.Shared.Float( 0, 1 ) );
 	}
 
 	void RunDelayedParticles()
@@ -799,27 +908,23 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 			DelayedParticles.RemoveAt( i );
 
 			SceneMetrics.ParticlesCreated++;
-
-			try
-			{
-				OnParticleCreated?.Invoke( p );
-			}
-			catch ( System.Exception e )
-			{
-				Log.Warning( e );
-			}
+			NotifyParticleCreated( p );
 		}
 	}
 
 	readonly record struct ParticleCollisionPrefab( GameObject prefabSource, Vector3 position, Rotation rotation );
-	ConcurrentBag<ParticleCollisionPrefab> ParticleCollisionPrefabs = [];
+	// Filled from the parallel update; created on first use so idle effects carry no bags.
+	ConcurrentBag<ParticleCollisionPrefab> _collisionPrefabs;
 
 	internal readonly record struct DeferredParticleForce( PhysicsBody body, Vector3 position, Vector3 force );
-	ConcurrentBag<DeferredParticleForce> DeferredParticleForces = [];
+	ConcurrentBag<DeferredParticleForce> _deferredForces;
 
 	internal void SpawnDeferredParticleCollisionPrefabs()
 	{
-		foreach ( var collision in ParticleCollisionPrefabs )
+		if ( _collisionPrefabs is null || _collisionPrefabs.IsEmpty )
+			return;
+
+		foreach ( var collision in _collisionPrefabs )
 		{
 			if ( !collision.prefabSource.IsValid() )
 				continue;
@@ -829,16 +934,19 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 
 			if ( Scene.IsEditor )
 			{
-				_spawnedGameObjects.Add( go );
+				(_spawnedGameObjects ??= new()).Add( go );
 			}
 		}
 
-		ParticleCollisionPrefabs.Clear();
+		_collisionPrefabs.Clear();
 	}
 
 	internal void ApplyDeferredParticleForces()
 	{
-		foreach ( var force in DeferredParticleForces )
+		if ( _deferredForces is null || _deferredForces.IsEmpty )
+			return;
+
+		foreach ( var force in _deferredForces )
 		{
 			if ( force.body is not null && force.body.IsValid() )
 			{
@@ -846,18 +954,19 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 			}
 		}
 
-		DeferredParticleForces.Clear();
+		_deferredForces.Clear();
 	}
 
 	void AddBoneTarget( SkinnedModelRenderer target )
 	{
+		_boneTargets ??= new();
 		_boneTargets.TryGetValue( target, out var count );
 		_boneTargets[target] = count + 1;
 	}
 
 	void ReleaseBoneTarget( SkinnedModelRenderer target )
 	{
-		if ( !_boneTargets.TryGetValue( target, out var count ) )
+		if ( _boneTargets is null || !_boneTargets.TryGetValue( target, out var count ) )
 			return;
 
 		if ( count <= 1 )
@@ -873,6 +982,9 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	/// </summary>
 	void PrimeBoneTargets()
 	{
+		if ( _boneTargets is null )
+			return;
+
 		foreach ( var target in _boneTargets.Keys )
 		{
 			target.EnsureBoneSnapshot();
@@ -917,15 +1029,15 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 	public Particle Emit( Vector3 position, float delta, SkinnedModelRenderer attachTarget, int boneIndex )
 	{
 		var localSpace = LocalSpace.Evaluate( 0, 254 ).Clamp( 0, 1 );
-		var delay = StartDelay.Evaluate( delta, Random.Shared.Float() );
+		var delay = StartDelay.Evaluate( delta, ParticleRandom.Shared.Float() );
 
-		var p = Particle.Create();
+		var p = Particle.Create( Scene?.ParticlePool );
 
 		p.Position = position;
 		p.StartPosition = position;
 		p.Radius = 1.0f;
 		p.AttachBoneIndex = boneIndex;
-		p.Velocity = Vector3.Random.Normal * StartVelocity.Evaluate( delta, Random.Shared.Float() );
+		p.Velocity = ParticleRandom.Shared.VectorInSphere().Normal * StartVelocity.Evaluate( delta, ParticleRandom.Shared.Float() );
 
 		// Read the bone's transform straight off the renderer's snapshot - no per-frame target resolution.
 		// Falls back to the emitter transform when there's no bone target.
@@ -941,15 +1053,29 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 				spaceTx = boneTx;
 		}
 
-		var initialVelocity = InitialVelocity.Evaluate( delta, Random.Shared.Float(), Random.Shared.Float(), Random.Shared.Float() );
+		var initialVelocity = InitialVelocity.Evaluate( delta, ParticleRandom.Shared.Float(), ParticleRandom.Shared.Float(), ParticleRandom.Shared.Float() );
 		p.Velocity += initialVelocity.LerpTo( spaceTx.NormalToWorld( initialVelocity ) * initialVelocity.Length, localSpace );
+
+		if ( ApplyRotation )
+		{
+			p.StartAngles.pitch = InitialPitch.Evaluate( delta, ParticleRandom.Shared.Float() );
+			p.StartAngles.yaw = InitialYaw.Evaluate( delta, ParticleRandom.Shared.Float() );
+			p.StartAngles.roll = InitialRoll.Evaluate( delta, ParticleRandom.Shared.Float() );
+			p.Angles = p.StartAngles;
+		}
+
+		if ( ApplyShape )
+		{
+			p.StartScale = InitialScale.Evaluate( delta, ParticleRandom.Shared.Float() );
+			p.Size = p.StartScale;
+		}
 
 		p.BornTime += delay;
 		p.DeathTime = p.BornTime + Lifetime.Evaluate( delta, p.Rand( 145, 100 ) );
 
-		if ( UsePrefabFeature && FollowerPrefabChance.Evaluate( delta, Random.Shared.Float( 0, 1 ) ) > Random.Shared.Float() )
+		if ( UsePrefabFeature && FollowerPrefabChance.Evaluate( delta, ParticleRandom.Shared.Float( 0, 1 ) ) > ParticleRandom.Shared.Float() )
 		{
-			var prefabSource = Random.Shared.FromList( FollowerPrefab );
+			var prefabSource = ParticleRandom.Shared.FromList( FollowerPrefab );
 			if ( prefabSource.IsValid() )
 			{
 				p.Follower = prefabSource.Clone( position, p.Angles );
@@ -957,7 +1083,7 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 
 				if ( Scene.IsEditor )
 				{
-					_spawnedGameObjects.Add( p.Follower );
+					(_spawnedGameObjects ??= new()).Add( p.Follower );
 				}
 			}
 		}
@@ -970,22 +1096,46 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 		{
 			Particles.Add( p );
 			SceneMetrics.ParticlesCreated++;
-
-			try
-			{
-				OnParticleCreated?.Invoke( p );
-			}
-			catch ( System.Exception e )
-			{
-				Log.Warning( e );
-			}
+			NotifyParticleCreated( p );
 		}
 
 		return p;
 	}
 
+	void NotifyParticleCreated( Particle particle ) => NotifyParticleCallbacks( particle, OnParticleCreated, ParticleCreated );
+
+	static void NotifyParticleCallbacks( Particle particle, Action<Particle> callback, Action<Particle> listeners )
+	{
+		if ( callback is not null ) InvokeParticleCallback( callback, particle );
+		if ( listeners is not null ) InvokeParticleCallback( listeners, particle );
+	}
+
+	static void InvokeParticleCallback( Action<Particle> callback, Particle particle )
+	{
+		try
+		{
+			callback( particle );
+		}
+		catch ( System.Exception e )
+		{
+			Log.Warning( e );
+		}
+	}
+
 	public void Terminate( Particle p )
 	{
+		if ( ReleaseParticle( p ) )
+			Particles.Remove( p );
+	}
+
+	/// <summary>
+	/// Tear down a particle that is leaving the effect and return it to the pool. Does not touch <see cref="Particles"/>.
+	/// </summary>
+	bool ReleaseParticle( Particle p )
+	{
+		if ( p.IsReleased ) return false;
+		p.IsReleased = true;
+
 		// Release by reference, not IsValid() - a destroyed renderer is still a valid dictionary key, so the
 		// ref-count stays balanced.
 		if ( p.AttachTarget is not null )
@@ -1013,21 +1163,13 @@ public sealed partial class ParticleEffect : Component, Component.ExecuteInEdito
 			p.Follower = null;
 		}
 
-		try
-		{
-			OnParticleDestroyed?.Invoke( p );
-		}
-		catch ( System.Exception e )
-		{
-			Log.Warning( e );
-		}
+		NotifyParticleCallbacks( p, OnParticleDestroyed, ParticleDestroyed );
 
-		Particles.Remove( p );
-
-		if ( Particle.Pool.Count < 4096 )
-			Particle.Pool.Enqueue( p );
+		if ( Scene?.ParticlePool is { Count: < 4096 } pool )
+			pool.Enqueue( p );
 
 		SceneMetrics.ParticlesDestroyed++;
+		return true;
 	}
 
 	internal void OnControllerDisabled( Component c )

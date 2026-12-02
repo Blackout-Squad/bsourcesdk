@@ -8,11 +8,22 @@ public partial class Scene : GameObject
 	[ActionGraphIgnore]
 	public SceneTrace Trace => new SceneTrace( this );
 
-	internal IEnumerable<SceneTraceResult> RunTraceAll( SceneTrace trace )
+	[ThreadStatic] static List<PhysicsTraceResult> _physicsTraceScratch;
+
+	internal List<SceneTraceResult> RunTraceAll( SceneTrace trace )
+	{
+		var results = new List<SceneTraceResult>();
+		RunTraceAll( trace, results );
+		return results;
+	}
+
+	/// <summary>
+	/// Run the trace into <paramref name="results"/>, which is cleared first, sorted by distance.
+	/// </summary>
+	internal void RunTraceAll( SceneTrace trace, List<SceneTraceResult> results )
 	{
 		SceneMetrics.RayTraceAll++;
-
-		List<SceneTraceResult> results = new List<SceneTraceResult>();
+		results.Clear();
 
 		if ( trace.NeedsFilterCallback )
 		{
@@ -20,10 +31,21 @@ public partial class Scene : GameObject
 			trace.PhysicsTrace.filterCallback = SceneTrace.PhysicsFilterCallback;
 		}
 
+		List<PhysicsTraceResult> physicsResults = null;
+
 		if ( trace.IncludePhysicsWorld )
 		{
-			var physicsResults = trace.PhysicsTrace.RunAll();
+			physicsResults = _physicsTraceScratch ??= new List<PhysicsTraceResult>();
+			physicsResults.Clear();
+			trace.PhysicsTrace.RunAll( physicsResults );
+		}
 
+		// Sized up front. Physics hits are usually all of them, and growing from empty reallocates the backing
+		// array several times per trace.
+		results.EnsureCapacity( physicsResults?.Count ?? 0 );
+
+		if ( physicsResults is not null )
+		{
 			foreach ( var result in physicsResults )
 			{
 				var sceneResult = SceneTraceResult.From( this, result );
@@ -46,16 +68,13 @@ public partial class Scene : GameObject
 			}
 		}
 
-		foreach ( var system in systems.Values )
+		for ( var i = 0; i < traceProviders.Count; i++ )
 		{
-			if ( system is GameObjectSystem.ITraceProvider traceProvider )
-			{
-				traceProvider.DoTrace( trace, results );
-			}
+			traceProviders[i].DoTrace( trace, results );
 		}
 
 		SceneTrace.ClearTraceFilter();
-		return results.OrderBy( r => r.Fraction );
+		results.Sort( static ( a, b ) => a.Fraction.CompareTo( b.Fraction ) );
 	}
 
 	internal unsafe SceneTraceResult RunTrace( SceneTrace trace )
@@ -92,15 +111,12 @@ public partial class Scene : GameObject
 			}
 		}
 
-		foreach ( var system in systems.Values )
+		for ( var i = 0; i < traceProviders.Count; i++ )
 		{
-			if ( system is GameObjectSystem.ITraceProvider traceProvider )
-			{
-				var result = traceProvider.DoTrace( trace );
+			var result = traceProviders[i].DoTrace( trace );
 
-				if ( result.HasValue && result.Value.Fraction < bestResult.Fraction )
-					bestResult = result.Value;
-			}
+			if ( result.HasValue && result.Value.Fraction < bestResult.Fraction )
+				bestResult = result.Value;
 		}
 
 		SceneTrace.ClearTraceFilter();
@@ -123,100 +139,32 @@ public partial class Scene : GameObject
 		};
 	}
 
-	sealed class TraceQueryResult
-	{
-		public CQueryResult Vec = CQueryResult.Create();
-		~TraceQueryResult() => Vec.DeleteThis();
-	}
-
-	[ThreadStatic] static TraceQueryResult _threadQueryResult;
-	static CQueryResult ThreadQueryResult
-	{
-		get
-		{
-			_threadQueryResult ??= new TraceQueryResult();
-			_threadQueryResult.Vec.RemoveAll();
-			return _threadQueryResult.Vec;
-		}
-	}
-
 	/// <summary>
 	/// Find game objects in a sphere using physics.
 	/// </summary>
 	public IEnumerable<GameObject> FindInPhysics( Sphere sphere )
-	{
-		var results = ThreadQueryResult;
-		PhysicsWorld.native.Query( results, sphere.Center, sphere.Radius, 0x07 );
-		return FilterQueryResults( results );
-	}
+		=> PhysicsWorld.FindInPhysics( sphere );
+
+	internal void FindInPhysics( Sphere sphere, HashSet<GameObject> results )
+		=> PhysicsWorld._world.FindInPhysics( sphere, results );
 
 	/// <summary>
 	/// Find game objects in a box using physics.
 	/// </summary>
 	public IEnumerable<GameObject> FindInPhysics( BBox box )
-	{
-		var results = ThreadQueryResult;
-		PhysicsWorld.native.Query( results, box, 0x07 );
-		return FilterQueryResults( results );
-	}
+		=> PhysicsWorld.FindInPhysics( box );
 
 	/// <summary>
 	/// Find game objects in a frustum using physics.
 	/// </summary>
-	public unsafe IEnumerable<GameObject> FindInPhysics( Frustum frustum )
-	{
-		var corners = stackalloc Vector3[8];
-		if ( !frustum.TryGetCorners( corners ) )
-			return Enumerable.Empty<GameObject>();
-
-		var results = ThreadQueryResult;
-		PhysicsWorld.native.Query( results, (IntPtr)corners, 8, 0x07 );
-		return FilterQueryResults( results );
-	}
+	public IEnumerable<GameObject> FindInPhysics( Frustum frustum )
+		=> PhysicsWorld.FindInPhysics( frustum );
 
 	/// <summary>
 	/// Find physics bodies overlapping a sphere, writing into a caller-provided span.
 	/// </summary>
 	internal int FindBodiesInPhysics( Vector3 center, float radius, Span<PhysicsBody> result )
-	{
-		var queryResult = ThreadQueryResult;
-		PhysicsWorld.native.Query( queryResult, center, radius, 0x07 );
-
-		int total = queryResult.Count();
-		int written = 0;
-		for ( int i = 0; i < total && written < result.Length; i++ )
-		{
-			var shape = queryResult.Element( i );
-			if ( !shape.IsValid() ) continue;
-			var body = shape.Body;
-			if ( body.IsValid() ) result[written++] = body;
-		}
-		return written;
-	}
-
-	private HashSet<GameObject> FilterQueryResults( CQueryResult results )
-	{
-		var gameObjects = new HashSet<GameObject>();
-		int count = results.Count();
-		for ( int i = 0; i < count; ++i )
-		{
-			var shape = results.Element( i );
-			if ( !shape.IsValid() )
-				continue;
-
-			var body = shape.Body;
-			if ( !body.IsValid() )
-				continue;
-
-			var gameObject = body.GameObject;
-			if ( !gameObject.IsValid() )
-				continue;
-
-			gameObjects.Add( gameObject );
-		}
-
-		return gameObjects;
-	}
+		=> PhysicsWorld?._world?.FindBodiesInPhysics( center, radius, result ) ?? 0;
 }
 
 [Expose, ActionGraphIgnore]
@@ -228,8 +176,8 @@ public partial struct SceneTrace
 	internal bool IncludeRenderMeshes;
 	internal int CullMode;
 	internal bool IncludePhysicsWorld;
-	internal ImmutableArray<GameObject> IgnoreSingleObject = ImmutableArray<GameObject>.Empty;
-	internal ImmutableArray<GameObject> IgnoreHierarchy = ImmutableArray<GameObject>.Empty;
+	internal GameObjectIgnoreList IgnoreSingleObject;
+	internal GameObjectIgnoreList IgnoreHierarchy;
 
 	internal SceneTrace( Scene scene )
 	{
@@ -676,13 +624,13 @@ public partial struct SceneTrace
 	/// Do not hit this object
 	/// </summary>
 	[ActionGraphInclude, Group( "Filters" )]
-	public readonly SceneTrace IgnoreGameObject( GameObject obj ) { var t = this; t.IgnoreSingleObject = t.IgnoreSingleObject.Add( obj ); return t; }
+	public readonly SceneTrace IgnoreGameObject( GameObject obj ) { var t = this; t.IgnoreSingleObject.Add( obj ); return t; }
 
 	/// <summary>
 	/// Do not hit this object
 	/// </summary>
 	[ActionGraphInclude, Group( "Filters" )]
-	public readonly SceneTrace IgnoreGameObjectHierarchy( GameObject obj ) { var t = this; t.IgnoreHierarchy = t.IgnoreHierarchy.Add( obj ); return t; }
+	public readonly SceneTrace IgnoreGameObjectHierarchy( GameObject obj ) { var t = this; t.IgnoreHierarchy.Add( obj ); return t; }
 
 
 	// TODO - IgnoreGameObject, IgnoreGameObjectHierarchy versions that take multiple objects
@@ -739,8 +687,8 @@ public partial struct SceneTrace
 	internal static readonly Func<PhysicsShape, bool> PhysicsFilterCallback = FilterCallbackPhysicsShape;
 	internal static readonly Func<SceneObject, bool> MeshFilterCallback = FilterCallbackSceneObject;
 
-	[ThreadStatic] static ImmutableArray<GameObject> _traceIgnoreSingle;
-	[ThreadStatic] static ImmutableArray<GameObject> _traceIgnoreHierarchy;
+	[ThreadStatic] static GameObjectIgnoreList _traceIgnoreSingle;
+	[ThreadStatic] static GameObjectIgnoreList _traceIgnoreHierarchy;
 
 	internal static void SetTraceFilter( in SceneTrace trace )
 	{
@@ -805,13 +753,53 @@ public partial struct SceneTrace
 		//
 		// Ignore anything under a hierarchy we're skipping
 		//
-		for ( int i = 0; i < _traceIgnoreHierarchy.Length; i++ )
+		return !_traceIgnoreHierarchy.ContainsAncestorOf( go );
+	}
+}
+
+/// <summary>
+/// The objects a trace ignores. Holds the first inline, since most traces ignore just one.
+/// </summary>
+internal struct GameObjectIgnoreList
+{
+	GameObject _first;
+	bool _hasFirst;
+	ImmutableArray<GameObject> _rest;
+
+	public readonly bool IsEmpty => !_hasFirst;
+
+	public void Add( GameObject obj )
+	{
+		if ( !_hasFirst )
 		{
-			if ( go.IsAncestor( _traceIgnoreHierarchy[i] ) )
-				return false;
+			_first = obj;
+			_hasFirst = true;
+			return;
 		}
 
-		return true;
+		_rest = (_rest.IsDefault ? ImmutableArray<GameObject>.Empty : _rest).Add( obj );
+	}
+
+	public readonly bool Contains( GameObject obj )
+	{
+		if ( !_hasFirst ) return false;
+		if ( _first == obj ) return true;
+		return !_rest.IsDefault && _rest.Contains( obj );
+	}
+
+	public readonly bool ContainsAncestorOf( GameObject go )
+	{
+		if ( !_hasFirst ) return false;
+		if ( go.IsAncestor( _first ) ) return true;
+		if ( _rest.IsDefault ) return false;
+
+		for ( int i = 0; i < _rest.Length; i++ )
+		{
+			if ( go.IsAncestor( _rest[i] ) )
+				return true;
+		}
+
+		return false;
 	}
 }
 

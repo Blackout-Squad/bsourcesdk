@@ -1,7 +1,6 @@
 ﻿using NativeEngine;
 using Sandbox.Engine;
-using Steamworks;
-using Steamworks.Data;
+using Sandbox.SteamApi;
 using System.Threading;
 
 namespace Sandbox.Network;
@@ -100,9 +99,14 @@ public struct LobbyInformation
 	public string Game;
 
 	/// <summary>
-	/// Ping in milliseconds. Only available for dedicated servers, -1 if unknown.
+	/// Round-trip latency in milliseconds, or -1 if unknown. Steam lobbies use a relay-route estimate.
 	/// </summary>
 	public int Ping;
+
+	/// <summary>
+	/// True when Ping is estimated from Steam relay locations rather than measured from a server query.
+	/// </summary>
+	public bool IsPingEstimated;
 
 	public Dictionary<string, string> Data;
 
@@ -115,6 +119,33 @@ public struct LobbyInformation
 	/// True if this lobby should be hidden from server lists.
 	/// </summary>
 	public bool IsHidden => Data.TryGetValue( "hdn", out var value ) && value == "1";
+
+	/// <summary>
+	/// True if you need a password to join this lobby or server.
+	/// </summary>
+	public bool IsPasswordProtected => Data.TryGetValue( "pw", out var value ) && value == "1";
+
+	/// <summary>
+	/// The engine API version it's running - 0 if it doesn't say (a dedicated server's tags can be cut short).
+	/// </summary>
+	public int ApiVersion => Data is not null && Data.TryGetValue( "api", out var value ) && int.TryParse( value, out var api ) ? api : 0;
+
+	/// <summary>
+	/// The network protocol it talks - 0 if it doesn't say.
+	/// </summary>
+	public int NetworkProtocol => Data is not null && Data.TryGetValue( "protocol", out var value ) && int.TryParse( value, out var protocol ) ? protocol : 0;
+
+	/// <summary>
+	/// True if it can't be joined from this version of the game - it runs a different API version or network protocol.
+	/// Lobbies like this are only listed when asked for (Networking.QueryLobbies with includeOutdated). What it doesn't say
+	/// isn't held against it.
+	/// </summary>
+	public bool IsOutdated => (ApiVersion != 0 && ApiVersion != Protocol.Api) || (NetworkProtocol != 0 && NetworkProtocol != Protocol.Network);
+
+	/// <summary>
+	/// True if it's <see cref="IsOutdated"/> the other way - on a newer version than this one, which is what needs updating.
+	/// </summary>
+	public bool IsNewerVersion => ApiVersion > Protocol.Api || ((ApiVersion == 0 || ApiVersion == Protocol.Api) && NetworkProtocol > Protocol.Network);
 
 	/// <summary>
 	/// Return true if this lobby contains a friend.
@@ -133,11 +164,12 @@ internal static class DedicatedServer
 	internal static SteamNetwork.IdListenSocket IdSocket { get; private set; }
 
 	private static bool IsGameServerActive { get; set; }
-	private static bool Initialized { get; set; }
+	private static TaskCompletionSource<bool> _steamLogOn;
 
 	private static Dictionary<string, string> _data = new();
 	private static string _mapName;
 	private static string _name;
+	private static bool _passwordProtected;
 
 	/// <summary>
 	/// All metadata for this dedicated server.
@@ -152,8 +184,7 @@ internal static class DedicatedServer
 		get => _name;
 		set
 		{
-			var sgs = Steam.SteamGameServer();
-			if ( !sgs.IsValid || !Networking.IsHost )
+			if ( !SteamNative.GameServer.IsAvailable() || !Networking.IsHost )
 			{
 				_name = value;
 				return;
@@ -162,10 +193,34 @@ internal static class DedicatedServer
 			if ( _name == value )
 				return;
 
-			sgs.SetServerName( value );
-			sgs.SetAdvertiseServerActive( true );
+			SteamNative.GameServer.SetServerName( value );
+			SteamNative.GameServer.SetAdvertiseServerActive( true );
 
 			_name = value;
+		}
+	}
+
+	/// <summary>
+	/// Whether the server browser shows this server needs a password (sv_password).
+	/// </summary>
+	public static bool PasswordProtected
+	{
+		get => _passwordProtected;
+		set
+		{
+			if ( !SteamNative.GameServer.IsAvailable() || !Networking.IsHost )
+			{
+				_passwordProtected = value;
+				return;
+			}
+
+			if ( _passwordProtected == value )
+				return;
+
+			SteamNative.GameServer.SetPasswordProtected( value );
+			SteamNative.GameServer.SetAdvertiseServerActive( true );
+
+			_passwordProtected = value;
 		}
 	}
 
@@ -177,8 +232,7 @@ internal static class DedicatedServer
 		get => _mapName;
 		set
 		{
-			var sgs = Steam.SteamGameServer();
-			if ( !sgs.IsValid || !Networking.IsHost )
+			if ( !SteamNative.GameServer.IsAvailable() || !Networking.IsHost )
 			{
 				_mapName = value;
 				return;
@@ -187,46 +241,24 @@ internal static class DedicatedServer
 			if ( _mapName == value )
 				return;
 
-			sgs.SetMapName( value );
-			sgs.SetAdvertiseServerActive( true );
+			SteamNative.GameServer.SetMapName( value );
+			SteamNative.GameServer.SetAdvertiseServerActive( true );
 
 			_mapName = value;
 		}
 	}
 
-	/// <summary>
-	/// Log a warning if the tags string is too long.
-	/// </summary>
-	private static void LogTagsLengthWarning( string tagsString )
-	{
-		if ( tagsString.Length <= 128 )
-			return;
-
-		var lost = tagsString[128..];
-		Log.Warning( $"Steam game tags exceed 128 char limit ({tagsString.Length} chars). Data dropped: \"{lost}\"" );
-	}
+	static string GameTags => string.Join( ",", _data.Select( kv => $"{kv.Key}:{kv.Value}" ) );
 
 	/// <summary>
 	/// Set data for this dedicated server. This data is used when querying or filtering servers. Uses game tags
-	/// internally, which have a hardcoded character limit enforced by Steam.
+	/// internally, which the native wrapper limits to the Steam UTF-8 buffer size.
 	/// </summary>
 	public static void SetData( string key, string value )
 	{
-		var sgs = Steam.SteamGameServer();
-		if ( !sgs.IsValid || !Networking.IsHost )
-		{
-			_data[key] = value;
-			return;
-		}
-
 		_data[key] = value;
-
-		var tagsString = string.Join( ",", _data.Select( kv => $"{kv.Key}:{kv.Value}" ) );
-
-		if ( tagsString.Length > 128 )
-			LogTagsLengthWarning( tagsString );
-
-		sgs.SetGameTags( tagsString[..Math.Min( 128, tagsString.Length )] );
+		if ( Networking.IsHost && SteamNative.GameServer.IsAvailable() )
+			SteamNative.GameServer.SetGameTags( GameTags );
 	}
 
 	/// <summary>
@@ -239,34 +271,22 @@ internal static class DedicatedServer
 
 	public static async Task<bool> Start( LobbyConfig config )
 	{
-		if ( !Initialized )
-		{
-			Dispatch.Install<SteamServersConnected_t>( OnConnected, true );
-			Dispatch.Install<SteamServerConnectFailure_t>( OnConnectionFailed, true );
-			Dispatch.Install<SteamServersDisconnected_t>( OnDisconnected, true );
-			Dispatch.Install<ValidateAuthTicketResponse_t>( SteamNetwork.SocketConnection.OnValidateAuthTicket, false );
-			Dispatch.Install<ValidateAuthTicketResponse_t>( SteamNetwork.SocketConnection.OnValidateAuthTicket, true );
-
-			Initialized = true;
-		}
-
 		if ( !IsGameServerActive )
 		{
-			Steam.SteamGameServer_Init( Networking.Port, Networking.QueryPort, "1.0.0.0" );
+			await LogOnToSteamAsync();
 			Networking.Bootstrap();
 
 			// Conna: we can abstract this stuff out later, but for now we only use Steam networking for dedicated servers.
 			if ( Networking.HideAddress )
 			{
-				var sns = Steam.SteamNetworkingSockets();
-				sns.BeginRequestFakeIP();
+				SteamNative.NetworkingSockets.BeginAsyncRequestFakeIP();
 			}
 		}
 
 		await Task.Delay( 1000 );
 
 		var gameTitle = Application.GamePackage?.Title ?? "s&box";
-		var mapName = Application.MapPackage?.Title ?? GameNetworkSystem.CurrentSceneName ?? gameTitle;
+		var mapName = Application.Map?.Title ?? GameNetworkSystem.CurrentSceneName ?? gameTitle;
 
 		try
 		{
@@ -283,7 +303,7 @@ internal static class DedicatedServer
 				{ "revision", Application.GamePackage?.Revision?.VersionId.ToString() ?? string.Empty },
 				{ "protocol", Protocol.Network.ToString() },
 				{ "gameident", Application.GameIdent },
-				{ "mapident", Application.MapPackage?.Ident ?? string.Empty },
+				{ "mapident", Application.Map?.ServerTag ?? string.Empty },
 				{ "buildid", Application.Version },
 				{ "hdn", config.Hidden ? "1" : "0" },
 				{ "api", Protocol.Api.ToString() }
@@ -295,48 +315,20 @@ internal static class DedicatedServer
 				_data[kvp.Key] = kvp.Value;
 			}
 
-			var tagsString = string.Join( ",", _data.Select( kv => $"{kv.Key}:{kv.Value}" ) );
-
-			if ( tagsString.Length > 128 )
-				LogTagsLengthWarning( tagsString );
-
-			var sgs = Steam.SteamGameServer();
-			sgs.SetGameDescription( gameTitle );
-			sgs.SetGameTags( tagsString[..Math.Min( 128, tagsString.Length )] );
-			sgs.SetMaxPlayerCount( config.MaxPlayers );
-			sgs.SetProduct( "sbox" );
-			sgs.SetModDir( "sbox" );
-			sgs.SetDedicatedServer( true );
-			sgs.SetServerName( hostname );
-			sgs.SetMapName( mapName );
+			var passwordProtected = Networking.System?.Access.HasPassword ?? false;
+			SteamNative.GameServer.SetAdvertisement( gameTitle, hostname, mapName, config.MaxPlayers, passwordProtected, GameTags );
 
 			Networking.UpdateServerName( hostname );
 			Networking.MaxPlayers = config.MaxPlayers;
+			Networking.IsDedicatedServer = Application.IsDedicatedServer;
 
 			_mapName = mapName;
 			_name = hostname;
+			_passwordProtected = passwordProtected;
 
-			if ( !IsGameServerActive && !sgs.BLoggedOn() )
-			{
-				if ( !string.IsNullOrEmpty( Networking.GameServerToken ) )
-					sgs.LogOn( Networking.GameServerToken );
-				else
-					sgs.LogOnAnonymous();
-			}
+			if ( !await LogOnToSteamAsync() ) return false;
 
-			var timeout = TimeSpan.FromSeconds( 10f );
-			using var timeoutSource = new CancellationTokenSource( timeout );
-			var delay = TimeSpan.FromMilliseconds( 100 );
-
-			while ( !sgs.BLoggedOn() )
-			{
-				if ( timeoutSource.IsCancellationRequested )
-					return false;
-
-				await Task.Delay( delay, timeoutSource.Token );
-			}
-
-			sgs.SetAdvertiseServerActive( true );
+			SteamNative.GameServer.SetAdvertiseServerActive( true );
 
 			IpSocket ??= new SteamNetwork.IpListenSocket
 			{
@@ -365,19 +357,67 @@ internal static class DedicatedServer
 		}
 	}
 
-	private static void OnConnected( SteamServersConnected_t cb )
+	/// <summary>
+	/// Bring up the Steam game server and log on. The server's packages install from the workshop
+	/// before the server is started, so they call this too. Returns false if we couldn't log on.
+	/// </summary>
+	internal static async Task<bool> LogOnToSteamAsync()
 	{
-		Log.Warning( $"Connected to Steam" );
+		if ( !ThreadSafe.IsMainThread ) await MainThread.Wait();
+		if ( _steamLogOn is { } pending ) return await pending.Task;
+
+		if ( !SteamNative.GameServer.IsAvailable() )
+		{
+			SteamNative.GameServer.Initialize( Networking.Port, Networking.QueryPort, "1.0.0.0" );
+			if ( !SteamNative.GameServer.IsAvailable() ) return false;
+
+			EngineFileSystem.DownloadedFiles.CreateDirectory( "/workshop" );
+			if ( !SteamNative.Workshop.InitWorkshopForGameServer( EngineFileSystem.DownloadedFiles.GetFullPath( "/workshop" ) ) )
+				Log.Warning( "Couldn't initialize the workshop for the game server" );
+
+			SteamNative.GameServer.ConfigureDedicatedServer( Application.GamePackage?.Title ?? "s&box" );
+		}
+
+		if ( SteamNative.GameServer.IsLoggedOn() ) return true;
+
+		var completion = new TaskCompletionSource<bool>( TaskCreationOptions.RunContinuationsAsynchronously );
+		_steamLogOn = completion;
+
+		try
+		{
+			SteamNative.GameServer.LogOn( Networking.GameServerToken );
+			return await completion.Task.WaitAsync( TimeSpan.FromSeconds( 10 ) );
+		}
+		catch ( TimeoutException )
+		{
+			Log.Warning( "Timed out waiting for Steam game server logon." );
+			return false;
+		}
+		finally
+		{
+			completion.TrySetResult( false );
+			if ( _steamLogOn == completion ) _steamLogOn = null;
+		}
 	}
 
-	private static void OnDisconnected( SteamServersDisconnected_t cb )
+	internal static void OnConnected()
 	{
-		Log.Warning( $"Connection to Steam Disconnected: {cb.Result}" );
+		_steamLogOn?.TrySetResult( true );
+		Log.Info( "Connected to Steam" );
+
+		Utility.Steam.InitializeClient();
 	}
 
-	private static void OnConnectionFailed( SteamServerConnectFailure_t cb )
+	internal static void OnDisconnected( Result result )
 	{
-		Log.Warning( $"Connection to Steam Failed: {cb.Result}" );
+		_steamLogOn?.TrySetResult( false );
+		Log.Warning( $"Connection to Steam Disconnected: {result}" );
+	}
+
+	internal static void OnConnectionFailed( Result result, bool stillRetrying )
+	{
+		if ( !stillRetrying ) _steamLogOn?.TrySetResult( false );
+		Log.Warning( $"Connection to Steam Failed: {result} (retrying: {stillRetrying})" );
 	}
 
 	public static void Hide()
@@ -385,17 +425,19 @@ internal static class DedicatedServer
 		if ( !IsGameServerActive )
 			return;
 
-		var sgs = Steam.SteamGameServer();
 
-		if ( sgs.IsValid )
+		if ( SteamNative.GameServer.IsAvailable() )
 		{
-			sgs.SetAdvertiseServerActive( false );
+			SteamNative.GameServer.SetAdvertiseServerActive( false );
 		}
 	}
 
 	public static void Shutdown()
 	{
-		if ( !IsGameServerActive )
+		_steamLogOn?.TrySetResult( false );
+		_steamLogOn = null;
+
+		if ( !IsGameServerActive && !SteamNative.GameServer.IsAvailable() )
 			return;
 
 		IdSocket?.Dispose();
@@ -406,11 +448,11 @@ internal static class DedicatedServer
 
 		try
 		{
-			var sgs = Steam.SteamGameServer();
 
-			if ( sgs.IsValid )
+
+			if ( SteamNative.GameServer.IsAvailable() )
 			{
-				sgs.LogOff();
+				SteamNative.GameServer.LogOff();
 			}
 		}
 		catch ( Exception e )
@@ -418,7 +460,10 @@ internal static class DedicatedServer
 			Log.Error( e );
 		}
 
-		Steam.SteamGameServer_Shutdown();
+		if ( Application.IsDedicatedServer )
+			Storage.CancelDownloads();
+
+		SteamNative.GameServer.Shutdown();
 		IsGameServerActive = false;
 	}
 }

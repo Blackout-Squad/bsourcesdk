@@ -1,5 +1,6 @@
 ﻿using BlowoutTeamSoft.Engine.Interfaces.Assets;
 using Sandbox.Internal;
+using Sandbox.Engine;
 using Sandbox.Utility;
 using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
@@ -38,11 +39,16 @@ public abstract class ResourceGenerator
 	public virtual bool CacheToDisk => false;
 
 	/// <summary>
+	/// Other assets whose compiled output generating this reads, by path, known without generating it.
+	/// </summary>
+	internal virtual IEnumerable<string> CompiledReads => [];
+
+	/// <summary>
 	/// Create a ResourceGenerator by name
 	/// </summary>
 	public static ResourceGenerator<T> Create<T>( string generatorName ) where T : class, IBlowoutEngineAsset
 	{
-		var typeLibrary = TypeLibrary.Editor ?? Game.TypeLibrary;
+		var typeLibrary = TypeLibrary.Editor ?? GlobalContext.Current.TypeLibrary;
 		if ( typeLibrary is null ) return default;
 
 		var t = typeLibrary.GetType<ResourceGenerator<T>>( generatorName );
@@ -88,7 +94,7 @@ public abstract class ResourceGenerator
 	/// <returns></returns>
 	public static IBlowoutEngineAsset CreateResource( EmbeddedResource obj, Options options, Type type )
 	{
-		var typeLibrary = TypeLibrary.Editor ?? Game.TypeLibrary;
+		var typeLibrary = TypeLibrary.Editor ?? GlobalContext.Current.TypeLibrary;
 		if ( typeLibrary is null ) return default;
 
 		var t = typeLibrary.GetType<ResourceGenerator>( obj.ResourceGenerator );

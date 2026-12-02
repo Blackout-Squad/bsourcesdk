@@ -120,8 +120,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 			if ( GameObject.IsDeserializing )
 				return;
 
-			ClearProcedurals();
-			UpdateComponents();
+			RebuildProcedurals();
 		}
 	}
 
@@ -132,6 +131,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 	public bool StartAsleep { get; set; }
 
 	[Property] public Action OnPropBreak { get; set; }
+	[Property] public Action<List<Gib>> OnGibsCreated { get; set; }
 	[Property] public Action<DamageInfo> OnPropTakeDamage { get; set; }
 
 	[Property, Hide]
@@ -139,6 +139,16 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 
 	[Property, Hide]
 	ModelRenderer ModelRenderer { get; set; }
+
+	/// <summary>
+	/// Override material carried over from the prop a gib broke off, applied to the renderer we create.
+	/// </summary>
+	internal Material InheritedMaterialOverride;
+
+	/// <summary>
+	/// Surface carried over from the prop a gib broke off, applied to the collider we create.
+	/// </summary>
+	internal Surface InheritedSurface;
 
 	void ClearProcedurals()
 	{
@@ -155,6 +165,51 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 		ProceduralComponents = null;
 
 		ModelRenderer = null;
+	}
+
+	/// <summary>
+	/// Create the components the model needs, reusing procedural ones that are still wanted (a cloned or
+	/// deserialized prop already has them) and destroying the rest.
+	/// </summary>
+	void RebuildProcedurals()
+	{
+		var previous = ProceduralComponents;
+		ProceduralComponents = null;
+		ModelRenderer = null;
+
+		// GetOrCreate would pick up a renderer of the wrong kind, so it goes first. Inside a callback batch a
+		// destroyed component stays valid, so it leaves the list rather than being destroyed again below.
+		if ( previous is not null && Model is not null )
+		{
+			var skinned = Model.BoneCount > 0;
+			for ( var i = previous.Count - 1; i >= 0; i-- )
+			{
+				if ( previous[i] is ModelRenderer renderer && (renderer is SkinnedModelRenderer) != skinned )
+				{
+					DestroyProcedural( renderer );
+					previous.RemoveAt( i );
+				}
+			}
+		}
+
+		UpdateComponents();
+
+		if ( previous is null )
+			return;
+
+		foreach ( var p in previous )
+		{
+			if ( ProceduralComponents?.Contains( p ) != true )
+				DestroyProcedural( p );
+		}
+	}
+
+	void DestroyProcedural( Component p )
+	{
+		if ( !p.IsValid() ) return;
+
+		p.Destroy();
+		Network?.Refresh( p );
 	}
 
 	void AddProcedural( Component p )
@@ -177,8 +232,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 
 		if ( !IsProxy )
 		{
-			ClearProcedurals();
-			UpdateComponents();
+			RebuildProcedurals();
 		}
 	}
 
@@ -205,8 +259,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 
 		if ( Active )
 		{
-			ClearProcedurals();
-			UpdateComponents();
+			RebuildProcedurals();
 		}
 	}
 
@@ -239,6 +292,11 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 		mr.MaterialGroup = MaterialGroup;
 		mr.Tint = Tint;
 
+		if ( InheritedMaterialOverride is not null )
+		{
+			mr.MaterialOverride = InheritedMaterialOverride;
+		}
+
 		AddProcedural( mr );
 
 		ModelRenderer = mr;
@@ -258,6 +316,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 			var collider = Components.GetOrCreate<ModelCollider>();
 			collider.Static = true;
 			collider.Model = Model;
+			ApplyInheritedSurface( collider );
 			AddProcedural( collider );
 
 			return;
@@ -269,6 +328,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 			var collider = Components.GetOrCreate<ModelCollider>();
 			collider.Static = false;
 			collider.Model = Model;
+			ApplyInheritedSurface( collider );
 
 			AddProcedural( collider );
 
@@ -283,29 +343,16 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 			rb.MassCenterOverride = part.MassCenterOverride;
 			rb.GravityScale = part.GravityScale;
 
-			if ( StartAsleep )
+			// A reused rigidbody may carry these from another model, so set them either way
+			rb.StartAsleep = StartAsleep;
+			if ( StartAsleep && rb.PhysicsBody.IsValid() )
 			{
-				rb.StartAsleep = true;
-
-				if ( rb.PhysicsBody.IsValid() )
-				{
-					rb.PhysicsBody.Sleeping = true;
-				}
+				rb.PhysicsBody.Sleeping = true;
 			}
 
-			// Evaluate parameters from model data
-			if ( Model.Data is not null )
-			{
-				if ( Model.Data.ImpactDamage > -1 )
-				{
-					rb.ImpactDamage = Model.Data.ImpactDamage;
-				}
-
-				if ( Model.Data.MinImpactDamageSpeed > -1 )
-				{
-					rb.MinImpactDamageSpeed = Model.Data.MinImpactDamageSpeed;
-				}
-			}
+			// Evaluate parameters from model data, the rigidbody's defaults otherwise
+			rb.ImpactDamage = Model.Data is { ImpactDamage: > -1 } ? Model.Data.ImpactDamage : 0f;
+			rb.MinImpactDamageSpeed = Model.Data is { MinImpactDamageSpeed: > -1 } ? Model.Data.MinImpactDamageSpeed : 500f;
 
 			AddProcedural( rb );
 
@@ -332,6 +379,29 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 		AddProcedural( physics );
 	}
 
+	void ApplyInheritedSurface( Collider collider )
+	{
+		if ( InheritedSurface.IsValid() )
+		{
+			collider.Surface = InheritedSurface;
+		}
+	}
+
+	static Material GetGibMaterialOverride( ModelRenderer mr )
+	{
+		if ( !mr.IsValid() )
+			return null;
+
+		if ( mr.MaterialOverride is not null )
+			return mr.MaterialOverride;
+
+		var materials = mr.Materials;
+		if ( materials.Count == 1 && materials.HasOverride( 0 ) )
+			return materials.GetOverride( 0 );
+
+		return null;
+	}
+
 	/// <summary>
 	/// True if this prop can be set on fire.
 	/// </summary>
@@ -347,6 +417,13 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 
 	[Sync]
 	public GameObject LastAttacker { get; set; }
+
+	bool Component.IDamageable.OnTraceAttack( in DamageInfo hit )
+	{
+		if ( IsProxy ) return false;
+		OnDamage( hit );
+		return true;
+	}
 
 	public void OnDamage( in DamageInfo damage )
 	{
@@ -431,6 +508,9 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 	public void Kill( DamageInfo damage = null )
 	{
 		OnBreak( damage );
+		// Destroy is deferred. Clear the broken prop from subsequent traces this frame.
+		foreach ( var collider in GetComponentsInChildren<Collider>() )
+			collider.Enabled = false;
 		GameObject.Destroy();
 	}
 
@@ -441,24 +521,30 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 		PlayBreakSound();
 
 		var wasImpact = damage?.Tags.Contains( "impact" ) ?? false;
-		NetworkCreateGibs( wasImpact );
+
+		if ( GameObject.HasFlagOrParent( GameObjectFlags.NotNetworked ) )
+			CreateGibs( wasImpact );
+		else
+			NetworkCreateGibs( wasImpact );
 
 		CreateExplosion();
 	}
 
 	public void CreateExplosion()
 	{
-		if ( Model?.Data.Explosive == false )
+		if ( Model?.Data is not { Explosive: true } data )
 			return;
 
-		var radius = Model.Data.ExplosionRadius;
+		var radius = data.ExplosionRadius;
 		if ( radius <= 0 ) radius = 256;
 
-		var damage = Model.Data.ExplosionDamage;
+		var damage = data.ExplosionDamage;
 		if ( damage <= 0 ) damage = 80;
 
-		var force = Model.Data.ExplosionForce;
+		var force = data.ExplosionForce;
 		if ( force <= 0 ) force = 1;
+
+		CreateScorchDecal();
 
 		var explosionPrefab = Game.Resources.Get<PrefabFile>( "/prefabs/engine/explosion_med.prefab" );
 		if ( explosionPrefab == null )
@@ -478,12 +564,36 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 			x.PhysicsForceScale = force;
 			x.DamageAmount = damage;
 			x.Attacker = LastAttacker;
+			x.Weapon = GameObject;
 			x.DamageTags?.Add( "explosion" );
 
 		}, FindMode.EverythingInSelfAndDescendants );
 
 		go.Enabled = true;
 		go.NetworkSpawn( true, null );
+	}
+
+	[Rpc.Broadcast( NetFlags.OwnerOnly )]
+	private void CreateScorchDecal()
+	{
+		var tr = Scene.Trace.Ray( new Ray( WorldPosition + new Vector3( 0, 0, 8 ), Vector3.Down ), 40 )
+			.IgnoreDynamic()
+			.IgnoreGameObjectHierarchy( GameObject )
+			.UseHitPosition( true )
+			.Run();
+
+		if ( !tr.Hit ) return;
+
+		var scorchPrefab = GameObject.GetPrefab( "/prefabs/engine/scorch.prefab" );
+		if ( scorchPrefab == null )
+		{
+			Log.Warning( "Can't find /prefabs/engine/scorch.prefab" );
+			return;
+		}
+
+		var go = scorchPrefab.Clone( tr.HitPosition + tr.Normal, Rotation.LookAt( -tr.Normal, Vector3.Up ) );
+		go.SetParent( tr.GameObject, true );
+		go.Enabled = true;
 	}
 
 	private void PlayBreakSound()
@@ -528,7 +638,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 		if ( Model is null )
 			return gibs;
 
-		var spawnServerGibs = !Network.IsProxy;
+		var spawnServerGibs = Networking.IsHost;
 		var spawnClientGibs = !Application.IsDedicatedServer;
 
 		var breaklist = Model.GetData<ModelBreakPiece[]>();
@@ -537,6 +647,9 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 
 		var rb = Components.Get<Rigidbody>();
 		var mr = Components.Get<ModelRenderer>();
+
+		var materialOverride = GetGibMaterialOverride( mr );
+		var surface = Components.Get<Collider>()?.Surface;
 
 		gibs.EnsureCapacity( breaklist.Length );
 
@@ -570,6 +683,8 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 				}
 
 				var c = gib.Components.Create<Gib>( false );
+				c.InheritedMaterialOverride = materialOverride;
+				c.InheritedSurface = surface;
 				c.FadeTime = breakModel.FadeTime;
 				c.Model = model;
 				c.Enabled = true;
@@ -581,8 +696,9 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 				if ( breakModel.IsClientOnly )
 				{
 					gib.Tags.Add( "debris", "clientside" ); // no physics interactions
+					gib.Flags |= GameObjectFlags.NotNetworked; // every peer makes its own, keep them out of snapshots
 				}
-				else if ( !IsProxy )
+				else if ( Networking.IsHost )
 				{
 					// Spawn on the network
 					gib.NetworkSpawn( true, null );
@@ -629,6 +745,8 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 			}
 		}
 
+		OnGibsCreated?.Invoke( gibs );
+
 		return gibs;
 	}
 
@@ -641,8 +759,7 @@ public class Prop : Component, Component.ExecuteInEditor, Component.IDamageable
 		if ( !Active )
 		{
 			// If we're not active, we want to restore the procedural components again
-			ClearProcedurals();
-			UpdateComponents();
+			RebuildProcedurals();
 		}
 
 		if ( ProceduralComponents is null )

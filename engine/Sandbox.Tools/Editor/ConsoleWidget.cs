@@ -10,7 +10,7 @@ using System.Text;
 
 namespace Editor;
 
-[Dock( "Editor", "Console", "text_snippet" )]
+[Dock( "Editor", "Console", "text_snippet", DockArea.AutoHideBottom )]
 internal class ConsoleWidget : Widget, IDebugConsole
 {
 	internal static ConsoleWidget Instance { get; private set; }
@@ -67,7 +67,7 @@ internal class ConsoleWidget : Widget, IDebugConsole
 	/// </summary>
 	void ClearDiagnosticLogs()
 	{
-		Output.SetEvents( Events.Where( x => !x.IsDiagnostic ) );
+		Output.SetEvents( Events.Where( x => !x.IsDiagnostic && ShouldShowEvent( x ) ) );
 	}
 
 	void PopulateDiagnostics()
@@ -233,34 +233,41 @@ internal class ConsoleWidget : Widget, IDebugConsole
 
 	void ClearStatusBar()
 	{
-		if ( EditorWindow is null )
-			return;
+		var statusBar = EditorWindow.IsValid() ? EditorWindow.StatusBar : null;
 
-		if ( CurrentStatusBarLog != null )
+		if ( CurrentStatusBarLog.IsValid() )
 		{
-			EditorWindow.StatusBar.RemoveWidget( CurrentStatusBarLog );
-			CurrentStatusBarLog?.Destroy();
-			CurrentStatusBarLog = null;
+			if ( statusBar.IsValid() )
+				statusBar.RemoveWidget( CurrentStatusBarLog );
+
+			CurrentStatusBarLog.Destroy();
 		}
 
-		EditorWindow.StatusBar.RemoveWidget( Message.Button );
-		EditorWindow.StatusBar.RemoveWidget( Warning.Button );
-		EditorWindow.StatusBar.RemoveWidget( Error.Button );
+		CurrentStatusBarLog = null;
 
-		// Get rid of old buttons
-		Message.Button?.Destroy();
+		foreach ( var button in new[] { Message.Button, Warning.Button, Error.Button } )
+		{
+			if ( !button.IsValid() )
+				continue;
+
+			if ( statusBar.IsValid() )
+				statusBar.RemoveWidget( button );
+
+			button.Destroy();
+		}
+
 		Message.Button = default;
-
-		Warning.Button?.Destroy();
 		Warning.Button = default;
-
-		Error.Button?.Destroy();
 		Error.Button = default;
 	}
 
 	void UpdateStatusBar( LogEvent e )
 	{
-		if ( CurrentStatusBarLog == null )
+		// The status bar and its children can be destroyed before this dock widget.
+		if ( !EditorWindow.IsValid() || !EditorWindow.StatusBar.IsValid() )
+			return;
+
+		if ( !CurrentStatusBarLog.IsValid() )
 		{
 			CurrentStatusBarLog = new StatusBarLog( this, e );
 			EditorWindow.StatusBar.AddWidgetLeft( CurrentStatusBarLog, 2 );
@@ -273,8 +280,8 @@ internal class ConsoleWidget : Widget, IDebugConsole
 	void AddConsoleMessage( Diagnostic diagnostic )
 	{
 		var msg = diagnostic.GetMessage();
-		var span = diagnostic.Location.GetLineSpan();
-		var mappedSpan = diagnostic.Location.GetMappedLineSpan();
+		var location = diagnostic.GetDisplayLocation();
+		var mappedSpan = location.GetMappedLineSpan();
 
 		AddConsoleMessage( new LogEvent()
 		{
@@ -292,7 +299,7 @@ internal class ConsoleWidget : Widget, IDebugConsole
 			},
 
 			// Generate a stack since diagnostics don't provide them (and shouldn't)
-			Stack = $"at {msg} in {(mappedSpan.HasMappedPath ? mappedSpan.Path : span.Path)}:line {(mappedSpan.Span.Start.Line + 1)}"
+			Stack = mappedSpan.IsValid ? $"at {msg} in {mappedSpan.Path}:line {mappedSpan.StartLinePosition.Line + 1}" : null
 		} );
 	}
 
@@ -327,6 +334,7 @@ internal class ConsoleWidget : Widget, IDebugConsole
 
 	void AddConsoleMessage( LogEvent e )
 	{
+		e = e.WithWeakArguments();
 		Events.Add( e );
 
 		if ( e.Level == LogLevel.Trace && Message.Button.IsValid() ) Message.Button.Text = GetCount( ++Message.Count );
@@ -708,10 +716,10 @@ internal class ConsoleWidget : Widget, IDebugConsole
 			// if an arg link, try to inspect arg
 			if ( anchor.StartsWith( "arg:" ) )
 			{
-				var i = anchor[4..].ToInt();
-				if ( i >= ev.Arguments.Length ) return false;
+				var argument = ev.GetArgument( anchor[4..].ToInt() );
+				if ( argument is null ) return false;
 
-				EditorUtility.InspectorObject = ev.Arguments[i];
+				EditorUtility.InspectorObject = argument;
 			}
 			else if ( Uri.TryCreate( anchor, UriKind.RelativeOrAbsolute, out var uri ) )
 			{
@@ -923,7 +931,7 @@ internal class ConsoleWidget : Widget, IDebugConsole
 	[Event( "scene.startplay" )]
 	private static void OnStartPlay()
 	{
-		if ( EditorPreferences.ClearConsoleOnPlay )
-			ConsoleWidget.Instance?.Clear();
+		if ( EditorPreferences.ClearConsoleOnPlay && Instance.IsValid() )
+			Instance.Clear();
 	}
 }

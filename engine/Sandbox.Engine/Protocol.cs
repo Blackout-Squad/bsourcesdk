@@ -8,15 +8,23 @@ public static class Protocol
 	/// <summary>
 	/// We cannot play packages with an Api version higher than this.
 	/// </summary>
-	public static int Api => 26;
+	public static int Api => 34;
 
 	/// <summary>
 	/// We cannot talk to servers or clients with a network protocol different to this.
 	/// </summary>
-	public static int Network => 1102;
+	public static int Network => 1126;
 }
 
 // Api Versions
+// 34. 28 November 2026 - Security hardening: packages are recompiled under the tighter access rules
+// 33. 29 October 2026 - AG2 adds the Sandbox.Animation namespace; AssetType.AnimationGraph now selects .ag, use LegacyAnimationGraph for .vanmgrph
+// 32. 22 October 2026 - ModelPhysics bodies and joints use NetList
+// 31. 17 October 2026 - Network stuff
+// 30. 05 October 2026 - Compiled sounds support Opus and Vorbis compression
+// 29. 29 August 2026 - Shipped packages run the engine's base, not their embedded copy
+// 28. 08 July 2026 - Map lights become Light components, stops old servers from loading garbage data
+// 27. 29 June 2026 - Failed attempt to switch xxhash3 to System.IO.Hashing
 // 26. 15 June 2026 - Frontend mounts, manual mount opt-in
 // 25. 27 March 2026 - Shadows 2
 // 24. 21 January 2026 - Weekly update
@@ -27,6 +35,25 @@ public static class Protocol
 
 
 // Network Versions
+// 1126. 29 November 2026 - Shot claims carry the hit bone and the host relays bullet damage and impulses to prop owners
+// 1125. 24 November 2026 - User commands pack named actions, controller axes, aim angles, mouse movement and wheel deltas
+// 1121. 23 November 2026 - ServerInfo says whether the host is a dedicated server
+// 1120. 22 November 2026 - Object create and refresh messages carry their JSON as UTF-8 bytes
+// 1119. 18 November 2026 - CodeArchive join snapshots advertise checksums
+// 1118. 16 November 2026 - WorkshopItems table for maps and addons; game Workshop ID in ServerInfo
+// 1117. 11 November 2026 - Scripts string table and ServerPackages resource readiness payload
+// 1116. 4 November 2026 - LoadSceneSnapshotMsg carries the maps to mount
+// 1115. 29th October 2026 - Voice travels as VoiceChatBroadcastMsg instead of the Msg_Voice RPC
+// 1114. 29 October 2026 - ParticleFloat uses an explicit BytePack format
+// 1113. 26th October 2026 - ServerInfo says which version of the game's workshop item the host has
+// 1112. 25th October 2026 - ServerInfo carries the host's SteamId
+// 1109. 14th October 2026 - Network rebuild: delta snapshot clusters, 32 bit snapshot ids, multicast relays, raw typed RPCs, targeted messages removed
+// 1108. 12th October 2026 - Delta snapshots carry the sender's time
+// 1107. 11th October 2026 - Server packages say which version of their workshop item the server has
+// 1106. 08th October 2026 - Hosts enforce private lobbies: AllowJoinMsg, privacy in the host handoff
+// 1105. 27th September 2026 - Voice is captured with SDL and encoded with Opus instead of Steam voice
+// 1104. 04th September 2026 - Host migration handoff messages, HostMigration in ServerInfo
+// 1103. 29th June 2026 - Failed attempt to switch xxhash3 to System.IO.Hashing
 // 1102. 14th May 2026 - Connection display names are resolved locally
 // 1101. 04th May 2026 - TargetedInternalMessage uses ISerializer (wire format change)
 // 1100. 30th March 2026 - Compress-before-chunk, chunking moved to wire layer

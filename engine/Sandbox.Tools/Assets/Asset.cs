@@ -3,12 +3,21 @@ using BlowoutTeamSoft.Engine.Assets;
 using BlowoutTeamSoft.Engine.Interfaces.Assets;
 using NativeEngine;
 using System;
+using System.IO;
 
 namespace Editor;
 
 [SkipHotload]
 public abstract partial class Asset
 {
+	internal static readonly string[] RelatedFileExts =
+	{
+		"",			// .scene
+		"_c",		// .scene_c
+		"_d",		// .scene_d
+		".meta",	// .scene.meta
+	};
+
 	internal Pixmap thumbnailOverride;
 
 	internal Asset()
@@ -18,7 +27,7 @@ public abstract partial class Asset
 
 	public override string ToString() => Path;
 
-	internal abstract void UpdateInternals( bool compileImmediately = true );
+	internal abstract void UpdateInternals();
 
 	/// <summary>
 	/// Tags for this asset, for filtering purposes in the Asset Browser.
@@ -26,6 +35,11 @@ public abstract partial class Asset
 	public AssetTags Tags { get; private set; }
 
 	internal ulong AssetId { get; set; }
+
+	/// <summary>
+	/// Unique GUID for this asset
+	/// </summary>
+	internal Guid Guid { get; set; }
 
 	/// <summary>
 	/// Name of the asset, usually the filename.
@@ -86,9 +100,18 @@ public abstract partial class Asset
 	public virtual bool IsProcedural => false;
 
 	/// <summary>
-	/// This asset is generated in the transient folder. You don't need to see it, or keep it around. It will re-generate from something else.
+	/// This asset is generated in the project's transient folder or the built-in menu's generated textures folder.
 	/// </summary>
-	public virtual bool IsTransient => AbsolutePath.Contains( "/.sbox/transient/" );
+	public virtual bool IsTransient
+	{
+		get
+		{
+			if ( AbsolutePath.Contains( "/.sbox/transient/" ) ) return true;
+			if ( !IsTrivialChild || !AbsolutePath.Contains( "/textures/generated/", StringComparison.OrdinalIgnoreCase ) ) return false;
+			var menu = EngineFileSystem.Root?.GetFullPath( "/addons/menu/Assets/textures/generated" )?.NormalizeFilename( false, false );
+			return menu is not null && AbsolutePath.StartsWith( menu + "/", StringComparison.OrdinalIgnoreCase );
+		}
+	}
 
 	/// <summary>
 	/// This asset is from the cloud, it's in the cloud folder
@@ -105,26 +128,42 @@ public abstract partial class Asset
 	/// </summary>
 	public abstract bool CanRecompile { get; }
 
+	/// <summary>
+	/// Before loading it: compiles it if it changed, as the asset system does for any resource it loads. False if
+	/// it failed to compile.
+	/// </summary>
+	internal virtual bool EnsureCurrentForLoad() => true;
+
 	internal virtual void OnRemoved()
 	{
 		CachedThumbnail = default;
 	}
 
 	/// <summary>
-	/// Delete this asset. Will send the source and compiled files to the recycle bin.
+	/// Delete this asset. Will send files to the recycle bin.
 	/// </summary>
-	public void Delete()
+	public bool Delete()
 	{
-		var compiled = GetCompiledFile( true );
-		var source = GetSourceFile( true );
+		var path = AbsolutePath;
+		if ( string.IsNullOrEmpty( path ) ) return false;
 
-		if ( !string.IsNullOrWhiteSpace( compiled ) )
-			EditorUtility.SendToRecycleBin( compiled );
+		if ( path.EndsWith( "_c" ) ) path = path[..^2];
 
-		if ( !string.IsNullOrWhiteSpace( source ) )
-			EditorUtility.SendToRecycleBin( source );
+		{
+			// TODO: Remove this once we have FileSystem.DeferChanges()
+			FileWatch.SuppressWatchers = RealTime.Now + 999;
+
+			// remove all components
+			foreach ( var ext in RelatedFileExts )
+			{
+				EditorUtility.SendToRecycleBin( AbsolutePath + ext );
+			}
+
+			FileWatch.SuppressWatchers = RealTime.Now;
+		}
 
 		IsDeleted = true;
+		return true;
 	}
 
 	/// <summary>
@@ -140,6 +179,29 @@ public abstract partial class Asset
 	/// <param name="absolute">Whether the path should be absolute or relative.</param>
 	/// <returns>The source file path, or null if the source files are not present.</returns>
 	public abstract string GetSourceFile( bool absolute = false );
+
+	/// <summary>
+	/// Returns the .meta file path, if enabled for this asset.
+	/// </summary>
+	internal string GetMetadataFile()
+	{
+		var f = AbsoluteSourcePath;
+		if ( string.IsNullOrEmpty( f ) ) return null;
+
+		// tony: Don't make metadata for cloud assets.. not my favourite addition ever
+		// we're mounting all the downloaded cloud assets first, and checking their tags, which is making fake metadata
+		// using the wrong paths
+		if ( IsCloud || IsTransient ) return null;
+
+		// modelname.vmdl_c -> modelname.vmdl
+		if ( f.EndsWith( "_c" ) )
+			f = f.Substring( 0, f.Length - 2 );
+
+		// modelname.vmdl -> modelname.vmdl.meta
+		f += ".meta";
+
+		return f;
+	}
 
 	internal Pixmap CachedThumbnail;
 	public bool HasCachedThumbnail => CachedThumbnail is not null && CachedThumbnail != AssetType?.Icon256;
@@ -207,6 +269,11 @@ public abstract partial class Asset
 	public abstract List<Asset> GetReferences( bool deep );
 
 	/// <summary>
+	/// Returns the assets read directly by the compiler, such as the source images of a texture.
+	/// </summary>
+	public virtual List<Asset> GetCompileInputs() => [];
+
+	/// <summary>
 	/// Returns assets that depend/use this asset.
 	/// </summary>
 	/// <param name="deep">Whether to recurse. For example, will also include maps that are using models which use this material asset, as opposed to returning just the models.</param>
@@ -270,21 +337,8 @@ public abstract partial class Asset
 		{
 			if ( _metadata != null ) return _metadata;
 
-			var f = GetSourceFile( true );
-			if ( string.IsNullOrEmpty( f ) ) f = GetCompiledFile( true );
+			var f = GetMetadataFile();
 			if ( string.IsNullOrEmpty( f ) ) return null;
-
-			// tony: Don't make metadata for cloud assets.. not my favourite addition ever
-			// we're mounting all the downloaded cloud assets first, and checking their tags, which is making fake metadata
-			// using the wrong paths
-			if ( f.Contains( "/.sbox/cloud/" ) ) return null;
-
-			// modelname.vmdl_c -> modelname.vmdl
-			if ( f.EndsWith( "_c" ) )
-				f = f.Substring( 0, f.Length - 2 );
-
-			// modelname.vmdl -> modelname.vmdl.meta
-			f += ".meta";
 
 			_metadata = new MetaData( f );
 			return _metadata;
@@ -361,6 +415,9 @@ public abstract partial class Asset
 
 			return null;
 		}
+
+		if ( AssetType.IsUncompiled )
+			return Resource.Load( resourceType, Path );
 
 		if ( resourceType.IsAssignableTo( typeof( GameResource ) ) )
 		{
@@ -480,13 +537,12 @@ public abstract partial class Asset
 		if ( !attribute.TargetType.IsAssignableTo( t ) || attribute.TargetType.IsAbstract )
 			return false;
 
-		// Make sure we have an up to date compiled version
-		if ( CanRecompile )
-		{
-			Compile( false );
-		}
+		// Compiled first if it changed, as any resource is. One that fails to compile still loads as it last compiled (a
+		// failed compile publishes nothing), so its editor can open it to fix it; building it still fails.
+		if ( !EnsureCurrentForLoad() )
+			Log.Warning( $"{this} failed to compile, loading it as it last compiled" );
 
-		obj = GameResource.GetPromise( attribute.TargetType, Path );
+		obj = GameResource.GetPromise( attribute.TargetType, new ResourceId() { Guid = Guid, Path = Path } );
 		if ( obj != null && !obj.IsPromise )
 			return true; // already exists and loaded
 
@@ -526,7 +582,7 @@ public abstract partial class Asset
 	/// <summary>
 	/// Try to get the raw Json string, for a managed asset type (a GameResource)
 	/// </summary>
-	public unsafe string ReadJson()
+	public string ReadJson()
 	{
 		// Don't bother
 		if ( !AssetType.IsGameResource )
@@ -544,10 +600,7 @@ public abstract partial class Asset
 				filename = GetCompiledFile( true );
 				var data = System.IO.File.ReadAllBytes( filename );
 
-				fixed ( byte* ptr = data )
-				{
-					return EngineGlue.ReadCompiledResourceFileJson( (IntPtr)ptr );
-				}
+				return Game.Resources.ReadCompiledResourceJson( data );
 			}
 			else
 			{
@@ -592,7 +645,11 @@ public abstract partial class Asset
 	/// </summary>
 	/// <param name="obj">The instance data to save.</param>
 	/// <returns>Whether the instance was successfully saved or not.</returns>
-	public virtual bool SaveToDisk( GameResource obj )
+	public virtual bool SaveToDisk( GameResource obj ) => SaveToDisk( obj, register: true );
+
+	internal bool SaveSource( GameResource obj ) => SaveToDisk( obj, register: false );
+
+	bool SaveToDisk( GameResource obj, bool register )
 	{
 		if ( obj == null )
 			return false;
@@ -619,7 +676,8 @@ public abstract partial class Asset
 				obj.SaveToDisk( filename, jsonString );
 
 				Compile( false );
-				obj.Register( Path );
+				if ( register )
+					obj.Register( Path );
 				return true;
 			}
 			catch ( System.Exception e )

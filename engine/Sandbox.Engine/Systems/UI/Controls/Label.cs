@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components;
 using Sandbox.Html;
 using System.Globalization;
 
@@ -19,10 +19,16 @@ namespace Sandbox.UI
 		internal string _text;
 		internal Rect _textRect;
 		internal TextBlock _textBlock;
+		internal bool IsGeneratedText;
 
 		int layoutStateHash;
 		bool sizeFinalized;
 		Vector2 availableSpace;
+
+		/// <summary>
+		/// A background-clip: text at or above this label is painting its glyphs, so it doesn't draw them itself.
+		/// </summary>
+		bool clipsBackgroundToText;
 
 		[Category( "Selection" )]
 		public bool ShouldDrawSelection
@@ -86,9 +92,12 @@ namespace Sandbox.UI
 		[Category( "Selection" )]
 		public Color SelectionColor
 		{
-			get => _textBlock?.SelectionColor ?? Color.Cyan.WithAlpha( 0.39f );
+			get => _textBlock?.SelectionColor ?? _selectionColor ?? Color.Cyan.WithAlpha( 0.39f );
 			set
 			{
+				// Kept for when the text block is made, on the first layout
+				_selectionColor = value;
+
 				if ( _textBlock == null ) return;
 				if ( _textBlock.SelectionColor == value ) return;
 
@@ -96,10 +105,12 @@ namespace Sandbox.UI
 			}
 		}
 
+		Color? _selectionColor;
+
 		public Label()
 		{
 			AddClass( "label" );
-			YogaNode.SetMeasureFunction( MeasureText );
+			LayoutTree.SetMeasureFunction( MeasureText );
 		}
 
 		public Label( string text, string classname = null ) : this()
@@ -108,11 +119,16 @@ namespace Sandbox.UI
 			AddClass( classname );
 		}
 
-		Vector2 MeasureText( YGNodeRef node, float width, YGMeasureMode widthMode, float height, YGMeasureMode heightMode )
+		Vector2 MeasureText( float width, Sandbox.Layout.MeasureMode widthMode, float height, Sandbox.Layout.MeasureMode heightMode )
 		{
 			try
 			{
 				if ( _textBlock == null ) return new Vector2( 2, 10 );
+
+				if ( widthMode == Sandbox.Layout.MeasureMode.MinContent )
+					return _textBlock.MeasureMinContent();
+				if ( heightMode == Sandbox.Layout.MeasureMode.MinContent )
+					return _textBlock.MeasureMinContent( widthMode == Sandbox.Layout.MeasureMode.Undefined ? float.NaN : width );
 
 				availableSpace = new Vector2( width, height );
 
@@ -155,20 +171,26 @@ namespace Sandbox.UI
 			{
 				value ??= "";
 
-				if ( Tokenize && value != null && value.Length > 1 && value[0] == '#' )
+				if ( Tokenize && value.Length > 1 && value[0] == '#' )
 				{
 					if ( _textToken == value ) return;
 					_textToken = value;
 
-					value = Language.GetPhrase( _textToken[1..] );
+					value = LanguageContainer.GetUiPhrase( _textToken[1..] );
+				}
+				else
+				{
+					_textToken = null;
 				}
 
 				if ( _text == value )
 					return;
 
 				_text = value;
+				ClearStyleSpans();
 				StringInfo.String = value ?? string.Empty;
 				CaretSantity();
+				LayoutTree?.MarkDirty();
 				SetNeedsPreLayout();
 			}
 		}
@@ -203,10 +225,29 @@ namespace Sandbox.UI
 			Text = value ?? "";
 		}
 
+		private int _caretPosition;
+
 		/// <summary>
 		/// Position of the text cursor/caret within the text, at which newly typed characters are inserted.
+		/// Setting it keeps it inside the text and scrolls to put it on screen - everything that moves
+		/// the caret goes through here, so nothing has to remember to do either.
 		/// </summary>
-		public int CaretPosition { get; set; }
+		public int CaretPosition
+		{
+			get => _caretPosition;
+			set
+			{
+				value = value.Clamp( 0, TextLength );
+				if ( _caretPosition == value ) return;
+
+				_caretPosition = value;
+
+				// Moving the caret any other way gives up the x that up and down were aiming for
+				if ( !_movingLine ) _desiredCaretX = null;
+
+				ScrollToCaret();
+			}
+		}
 
 		/// <summary>
 		/// Amount of characters in the text of the text entry. Not bytes.
@@ -218,6 +259,13 @@ namespace Sandbox.UI
 		/// </summary>
 		protected void CaretSantity()
 		{
+			// Nothing to clamp on a label nobody is editing, and counting text elements allocates
+			if ( CaretPosition == 0 && SelectionStart == 0 && SelectionEnd == 0 )
+			{
+				ClampScroll();
+				return;
+			}
+
 			if ( CaretPosition > TextLength )
 			{
 				CaretPosition = TextLength;
@@ -233,10 +281,13 @@ namespace Sandbox.UI
 				SelectionEnd = TextLength;
 				ScrollToCaret();
 			}
+
+			// The text can shrink out from under the scroll offset without the caret moving at all
+			ClampScroll();
 		}
 
 		/// <summary>
-		/// Returns the selected text.
+		/// Returns the selected text, or an empty string if the selection contains no text elements.
 		/// </summary>
 		public string GetSelectedText()
 		{
@@ -248,11 +299,15 @@ namespace Sandbox.UI
 			var s = Math.Min( SelectionStart, SelectionEnd );
 			var e = Math.Max( SelectionStart, SelectionEnd );
 
+			// Clamping can collapse a drag selection at the end, past the last text element.
+			if ( s == e ) return "";
+
 			return StringInfo.SubstringByTextElements( s, e - s );
 		}
 
 		public override string GetClipboardValue( bool cut )
 		{
+			if ( LayoutTree?.IsInlineParticipant == true ) return LayoutTree.SelectedInlineText;
 			if ( !HasSelection() )
 				return null;
 
@@ -274,16 +329,10 @@ namespace Sandbox.UI
 		{
 			base.PreLayout( cascade );
 
-			string styleContent = null;
-
-			if ( ComputedStyle.Content != null )
+			var styleContent = ComputedStyle.Content;
+			if ( styleContent is { Length: > 1 } && styleContent[0] == '#' )
 			{
-				styleContent = ComputedStyle.Content;
-
-				if ( styleContent.Length > 1 && styleContent[0] == '#' )
-				{
-					styleContent = Language.GetPhrase( styleContent[1..] );
-				}
+				styleContent = LanguageContainer.GetUiPhrase( styleContent[1..] );
 			}
 
 			var text = styleContent ?? Text ?? string.Empty;
@@ -292,10 +341,11 @@ namespace Sandbox.UI
 			{
 				_textBlock = new TextBlock();
 				_textBlock.LookupStyles = HtmlStyleLookup;
-				_textBlock.OnTextureChanged = MarkRenderDirty;
+				if ( _selectionColor is { } selectionColor ) _textBlock.SelectionColor = selectionColor;
 			}
 
 			_textBlock.NoWrap = !Multiline;
+			clipsBackgroundToText = (!IsFixed && cascade.ClipBackgroundToText) || ComputedStyle.BackgroundClip == BackgroundClip.Text;
 
 			if ( IsRich )
 			{
@@ -315,38 +365,77 @@ namespace Sandbox.UI
 				sizeFinalized = false;
 			}
 
+			_textBlock.StyleSpans = styleSpans;
+			_textBlock.StyleSpanScale = ScaleToScreen;
 			if ( _textBlock.UpdateStyles( ComputedStyle ) )
 			{
-				YogaNode.MarkDirty();
+				LayoutTree.MarkDirty();
 				sizeFinalized = false;
 			}
 		}
+
+		/// <summary>
+		/// Where the text is laid out, which scrolls with the caret in a text entry.
+		/// </summary>
+		Rect TextLayoutRect => new Rect( Box.RectInner.Position - caretScroll, Box.RectInner.Size );
+
+		/// <summary>
+		/// The rendered text this label lends to a background-clip: text, and where it sits.
+		/// </summary>
+		internal bool GetTextMask( out Texture texture, out Rect rect )
+		{
+			texture = null;
+			rect = default;
+
+			if ( !clipsBackgroundToText || _textBlock is null || ComputedStyle is null ) return false;
+
+			return _textBlock.GetMask( ComputedStyle, TextLayoutRect, out texture, out rect );
+		}
+
+		/// <summary>
+		/// Draw the text's shadows and outlines, which a background-clip: text fill goes on top of.
+		/// </summary>
+		internal void DrawTextEffects( Painter painter, BlendMode blendMode, float opacity )
+		{
+			if ( !clipsBackgroundToText || ComputedStyle is null ) return;
+			if ( LayoutTree?.IsInlineParticipant == true ) return;
+
+			_textBlock?.DrawEffects( painter, blendMode, ComputedStyle, TextLayoutRect, opacity );
+		}
+
 		private Styles HtmlStyleLookup( INode node )
 		{
-			if ( node.GetAttribute( "style", null ) is string styles )
-			{
-				Log.Warning( "TODO: Apply Html Styles" );
-			}
+			// Seed with the label's own computed styles so inherited properties are present.
+			// ComputedStyle is already in screen units, so it should never be rescaled.
+			var s = new Styles();
+			s.Add( ComputedStyle );
+
+			// Accumulate stylesheet + inline styles in logical units, scale once, then merge
+			var local = new Styles();
 
 			var blocks = AllStyleSheets
-							.SelectMany( x => x.Nodes )
-							.Select( x => x.Test( node ) )
-							.Where( x => x is not null )
-							.ToList();
+				.SelectMany( x => x.Nodes )
+				.Select( x => x.Test( node ) )
+				.Where( x => x is not null )
+				.ToList();
 
-			if ( blocks.Count == 0 )
-				return null;
-
-			blocks.Sort( StyleOrderer.Instance );
-
-			var s = new Styles();
-
-			foreach ( var entry in blocks )
+			if ( blocks.Count > 0 )
 			{
-				s.Add( entry.Block.Styles );
+				blocks.Sort( StyleOrderer.Instance );
+
+				foreach ( var entry in blocks )
+					local.Add( entry.Block.Styles );
 			}
 
-			s.ApplyScale( FindRootPanel().ScaleToScreen );
+			// Inline styles applied last, highest specificity wins
+			if ( node.GetAttribute( "style", null ) is string styles )
+			{
+				var p = new Parse( styles );
+				StyleParser.ParseStyles( ref p, local );
+			}
+
+			local.ApplyScale( FindRootPanel().ScaleToScreen );
+			s.Add( local );
 
 			return s;
 		}
@@ -354,6 +443,7 @@ namespace Sandbox.UI
 		public override void FinalLayout( Vector2 offset )
 		{
 			base.FinalLayout( offset );
+			if ( LayoutTree?.IsInlineParticipant == true ) return;
 
 			if ( !IsVisible ) return;
 			if ( ComputedStyle is null ) return;
@@ -363,7 +453,7 @@ namespace Sandbox.UI
 			if ( !sizeFinalized )
 			{
 				sizeFinalized = true;
-				YogaNode.MarkDirty();
+				LayoutTree.MarkDirty();
 			}
 
 			_textRect = Box.RectInner;
@@ -387,19 +477,40 @@ namespace Sandbox.UI
 			}
 
 			_textRect.Size = _textBlock.BlockSize;
+
+			// A resize can move the caret out of view even when it hasn't moved in the text.
+			if ( _scrolledSize != Box.RectInner.Size )
+			{
+				_scrolledSize = Box.RectInner.Size;
+				_caretIntoView = 3;
+			}
+
+			FinishCaretScroll();
 		}
 
-		public override void OnDraw()
+		public override void OnDraw( Painter painter )
 		{
-			// Ensure texture is created if we have text but no texture yet
-			if ( _textBlock != null && _textBlock.Texture == null && !string.IsNullOrEmpty( _textBlock.Text ) )
+			if ( LayoutTree?.IsInlineParticipant == true ) return;
+			// Make sure the text is laid out if we have text but no size yet
+			if ( _textBlock != null && _textBlock.BlockSize == default && !string.IsNullOrEmpty( _textBlock.Text ) )
 			{
 				_textBlock.SizeFinalized( Box.RectInner.Width, Box.RectInner.Height );
 			}
 
-			var rect = Box.RectInner;
-			rect.Position -= caretScroll;
-			_textBlock?.BuildDescriptors( CachedDescriptors, CachedOverrideBlendMode, ComputedStyle, rect, CachedRenderOpacity );
+			if ( clipsBackgroundToText ) return;
+
+			_textBlock?.Draw( painter, CachedOverrideBlendMode, ComputedStyle, TextLayoutRect, CachedRenderOpacity );
+		}
+
+		internal override bool TryGetContentBounds( out Rect bounds )
+		{
+			bounds = Box.Rect;
+			if ( !IsDrawnBy( typeof( Label ) ) ) return false;
+			if ( LayoutTree?.IsInlineParticipant == true || string.IsNullOrEmpty( _textBlock?.Text ) ) return true;
+
+			if ( _textBlock.GetInkRect( ComputedStyle, TextLayoutRect ) is not { } ink ) return false;
+			bounds.Add( ink );
+			return true;
 		}
 
 		public int GetLetterAt( Vector2 pos )
@@ -410,6 +521,13 @@ namespace Sandbox.UI
 		}
 
 		public int GetLetterAtScreenPosition( Vector2 pos ) => GetLetterAt( ScreenPositionToTextRectPosition( pos ) );
+
+		/// <summary>
+		/// Returns the text element under a screen position, or -1 outside the text.
+		/// Unlike caret hit testing, both halves of a character return the same index.
+		/// </summary>
+		public int GetCharacterAtScreenPosition( Vector2 pos ) =>
+			_textBlock?.GetCharacterAt( ScreenPositionToTextRectPosition( pos ) ) ?? -1;
 
 		Vector2 ScreenPositionToTextRectPosition( Vector2 pos )
 		{
@@ -431,8 +549,15 @@ namespace Sandbox.UI
 		/// </summary>
 		public override void LanguageChanged()
 		{
-			if ( _textToken == null ) return;
-			if ( !Tokenize ) return;
+			base.LanguageChanged();
+
+			if ( ComputedStyle?.Content?.StartsWith( '#' ) == true )
+			{
+				LayoutTree?.MarkDirty();
+				SetNeedsPreLayout();
+			}
+
+			if ( _textToken == null || !Tokenize ) return;
 
 			var token = _textToken;
 			_textToken = null; // skip cache
@@ -471,31 +596,49 @@ namespace Sandbox.UI
 			SetNeedsPreLayout();
 		}
 
+		/// <summary>
+		/// Called when a node within rich text (<see cref="IsRich"/>) is clicked, with the clicked
+		/// node. When set, this replaces the default behaviour - which opens a valid http/https
+		/// <c>href</c> on an anchor in the user's browser - letting you inspect the node and handle
+		/// custom anchor schemes or open in-game popups.
+		/// </summary>
+		[Parameter]
+		public Action<INode> OnNodeClicked { get; set; }
+
 		protected override void OnClick( MousePanelEvent e )
 		{
 			base.OnClick( e );
 
-			if ( hoveredNode is not null && hoveredNode.GetAttribute( "href", null ) is { } url )
+			if ( hoveredNode is null )
+				return;
+
+			if ( OnNodeClicked is not null )
 			{
-				bool isValid = Uri.TryCreate( url, UriKind.Absolute, out var parsedUri ) && (parsedUri.Scheme == "http" || parsedUri.Scheme == "https");
-
-				if ( !isValid )
-				{
-					Log.Warning( $"Blocked URL: {url}" );
-					return;
-				}
-
-				//
-				// Modal popup, are you sure etc?
-				//
-
-				System.Diagnostics.Process.Start( new System.Diagnostics.ProcessStartInfo()
-				{
-					FileName = parsedUri.ToString(),
-					UseShellExecute = true,
-					Verb = "open"
-				} );
+				OnNodeClicked.Invoke( hoveredNode );
+				return;
 			}
+
+			if ( hoveredNode.GetAttribute( "href", null ) is not { } url )
+				return;
+
+			bool isValid = Uri.TryCreate( url, UriKind.Absolute, out var parsedUri ) && (parsedUri.Scheme == "http" || parsedUri.Scheme == "https");
+
+			if ( !isValid )
+			{
+				Log.Warning( $"Blocked URL: {url}" );
+				return;
+			}
+
+			//
+			// Modal popup, are you sure etc?
+			//
+
+			System.Diagnostics.Process.Start( new System.Diagnostics.ProcessStartInfo()
+			{
+				FileName = parsedUri.ToString(),
+				UseShellExecute = true,
+				Verb = "open"
+			} );
 		}
 	}
 

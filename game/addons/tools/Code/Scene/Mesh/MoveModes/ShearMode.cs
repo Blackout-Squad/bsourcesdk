@@ -4,17 +4,19 @@
 /// Shear the selection by sliding vertices along one axis relative to another.
 /// </summary>
 [Title( "Shear" )]
-[Icon( "content_cut" )]
+[Icon( "meshtools/move_modes/shear.png" )]
 [Alias( "mesh.shear.mode" )]
 [Order( 5 )]
 public sealed class ShearMode : MoveMode
 {
 	private BBox _startBox;
+	private Rotation _basis;
 	private Dictionary<string, float> _axisDelta = new();
 
 	public override void OnBegin( SelectionTool tool )
 	{
-		_startBox = tool.CalculateSelectionBounds();
+		_basis = tool.GlobalSpace ? tool.CalculateSelectionBasis() : Rotation.Identity;
+		_startBox = _basis == Rotation.Identity ? tool.CalculateSelectionBounds() : tool.CalculateLocalBounds();
 		_axisDelta.Clear();
 	}
 
@@ -25,7 +27,7 @@ public sealed class ShearMode : MoveMode
 			Gizmo.Draw.IgnoreDepth = true;
 			Gizmo.Hitbox.DepthBias = 0.01f;
 			Gizmo.Hitbox.CanInteract = CanUseGizmo;
-			Gizmo.Transform = new Transform( tool.Pivot, Rotation.Identity );
+			Gizmo.Transform = new Transform( tool.Pivot.Position, _basis );
 
 			using var scaler = Gizmo.GizmoControls.PushFixedScale();
 
@@ -77,7 +79,7 @@ public sealed class ShearMode : MoveMode
 
 				using ( Gizmo.Scope( "shear_text" ) )
 				{
-					DrawText( tool.Pivot, $"{snappedShear:0.##}", color );
+					DrawText( tool.Pivot.Position, $"{snappedShear:0.##}", color );
 				}
 			}
 
@@ -86,11 +88,6 @@ public sealed class ShearMode : MoveMode
 				if ( !_axisDelta.ContainsKey( id ) )
 				{
 					_axisDelta[id] = 0f;
-				}
-
-				if ( !tool.DragStarted )
-				{
-					tool.StartDrag();
 				}
 
 				var delta = Gizmo.GetMouseDelta( position, constraintAxis );
@@ -102,9 +99,12 @@ public sealed class ShearMode : MoveMode
 
 					var snappedShear = SnapShear( _axisDelta[id] );
 
-					ApplyShear( tool, constraintAxis, shearAxis, snappedShear );
-					tool.UpdateDrag();
-					tool.Pivot = tool.CalculateSelectionOrigin();
+					if ( tool.DragStarted || snappedShear != 0 )
+					{
+						tool.StartDrag();
+						ApplyShear( tool, constraintAxis, shearAxis, snappedShear );
+						tool.UpdateDrag();
+					}
 				}
 			}
 		}
@@ -162,6 +162,6 @@ public sealed class ShearMode : MoveMode
 
 		var normalizedShear = shearAmount / MathF.Max( constraintSize, 1.0f );
 
-		tool.Shear( center, Rotation.Identity, shearAxis, constraintAxis, normalizedShear );
+		tool.Shear( _basis * center, _basis, shearAxis, constraintAxis, normalizedShear );
 	}
 }

@@ -24,6 +24,13 @@ partial class Model
 			public int Vertices { get; init; }
 			public int Triangles { get; init; }
 			public int LodMask { get; init; }
+
+			/// <summary>
+			/// Which body groups draw this mesh. A renderer draws it when this shares a bit with
+			/// its <see cref="ModelRenderer.BodyGroups"/>.
+			/// </summary>
+			public ulong MeshGroupMask { get; init; }
+
 			public int TranslucencyType { get; init; }
 			public Vector3 BoundsMin { get; init; }
 			public Vector3 BoundsMax { get; init; }
@@ -40,6 +47,8 @@ partial class Model
 			public float UvDensity { get; init; }
 			public int InstanceCount { get; init; }
 			public bool AlphaBlended { get; init; }
+			public int StartIndex { get; init; }
+			public int BaseVertex { get; init; }
 			public Material Material { get; init; }
 		}
 	}
@@ -66,7 +75,7 @@ partial class Model
 				var drawCalls = new ModelMeshInfo.DrawCallData[draws];
 				for ( int d = 0; d < draws; d++ )
 				{
-					native.GetDrawCallInfo( i, d, out int dcVerts, out int indices, out int primType, out float uvDensity, out int instanceCount, out int alphaBlendedInt );
+					native.GetDrawCallInfo( i, d, out int dcVerts, out int indices, out int primType, out float uvDensity, out int instanceCount, out int alphaBlendedInt, out int startIndex, out int baseVertex );
 
 					drawCalls[d] = new ModelMeshInfo.DrawCallData
 					{
@@ -76,7 +85,9 @@ partial class Model
 						UvDensity = uvDensity,
 						InstanceCount = instanceCount,
 						AlphaBlended = alphaBlendedInt != 0,
-						Material = Material.FromNative( native.GetDrawCallMaterial( i, d ) )
+						Material = Material.FromNative( native.GetDrawCallMaterial( i, d ) ),
+						StartIndex = startIndex,
+						BaseVertex = baseVertex
 					};
 				}
 
@@ -86,6 +97,7 @@ partial class Model
 					Vertices = verts,
 					Triangles = tris,
 					LodMask = lodMask,
+					MeshGroupMask = native.GetMeshGroupMaskForMesh( i ),
 					TranslucencyType = translucencyType,
 					BoundsMin = mins,
 					BoundsMax = maxs,

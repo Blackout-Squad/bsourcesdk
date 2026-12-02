@@ -10,11 +10,11 @@ public class PackageDto
 	public string Thumb { get; set; }
 	public string ThumbWide { get; set; }
 	public string ThumbTall { get; set; }
+	public PackageThumbnailSet Thumbnails { get; set; }
 	public DateTimeOffset Updated { get; set; }
 	public DateTimeOffset Created { get; set; }
 	public PackageUsageStats UsageStats { get; set; }
 	public long UsersNow { get; set; }
-	public PackageReviewStats ReviewStats { get; set; }
 	public string[] Tags { get; set; }
 	public int Favourited { get; set; }
 	public int VotesUp { get; set; }
@@ -65,12 +65,6 @@ public class PackageDto
 	public NewsPostDto LatestNews { get; set; }
 
 	/// <summary>
-	/// The 5 most recent visible changelists (summary only: id/title/version/date). Full detail is
-	/// available via the package/changelists API.
-	/// </summary>
-	public ChangeListSummary[] Changelists { get; set; } = [];
-
-	/// <summary>
 	/// What fraction of users got errors in the last day
 	/// </summary>
 	public float ErrorRate { get; set; }
@@ -104,4 +98,24 @@ public class PackageDto
 	{
 		return $"{Org.Ident}/{Ident}{append}";
 	}
+
+	/// <summary>
+	/// A shallow copy with its own <see cref="Flair"/> list, so per-viewer fields can be set
+	/// without touching a cached instance that other requests are reading.
+	/// </summary>
+	public PackageDto CopyForViewer()
+	{
+		var copy = (PackageDto)MemberwiseClone();
+		copy.Flair = Flair is null ? new() : new( Flair );
+		return copy;
+	}
 }
+
+public class PackageThumbnailSet
+{
+	public PackageThumbnail[] Square { get; set; }
+	public PackageThumbnail[] Wide { get; set; }
+	public PackageThumbnail[] Tall { get; set; }
+}
+
+public record PackageThumbnail( int Width, int Height, string Url );

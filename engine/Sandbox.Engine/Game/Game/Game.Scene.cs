@@ -28,6 +28,36 @@ public static partial class Game
 	/// the new scene (broadcast the scene change.) If we're in a networking
 	/// session, then only the host can change the scene.
 	/// </summary>
+	/// <param name="scene"></param>
+	/// <returns>Whether the scene was changed successfully.</returns>
+	public static bool ChangeScene( SceneFile scene )
+	{
+		var loadOptions = new SceneLoadOptions();
+		loadOptions.SetScene( scene );
+
+		return ChangeScene( loadOptions );
+	}
+
+	/// <summary>
+	/// Change the active scene and optionally bring all connected clients to
+	/// the new scene (broadcast the scene change.) If we're in a networking
+	/// session, then only the host can change the scene.
+	/// </summary>
+	/// <param name="scenePath">The relative path to the scene to load.</param>
+	/// <returns>Whether the scene was changed successfully.</returns>
+	public static bool ChangeScene( string scenePath )
+	{
+		var loadOptions = new SceneLoadOptions();
+		loadOptions.SetScene( scenePath );
+
+		return ChangeScene( loadOptions );
+	}
+
+	/// <summary>
+	/// Change the active scene and optionally bring all connected clients to
+	/// the new scene (broadcast the scene change.) If we're in a networking
+	/// session, then only the host can change the scene.
+	/// </summary>
 	/// <param name="options">The <see cref="SceneLoadOptions"/> to use which also specifies which scene to load.</param>
 	/// <returns>Whether the scene was changed successfully.</returns>
 	public static bool ChangeScene( SceneLoadOptions options )
@@ -54,6 +84,10 @@ public static partial class Game
 
 	internal static void Render( SwapChainHandle_t swapChain )
 	{
+		// An exported game's own loading screen, in place of whatever's loading
+		if ( StandaloneLoadingScene.Render( swapChain ) )
+			return;
+
 		// IToolsDll.OnRender handles the case where game is not playing (render from editor scene)
 		if ( !IsPlaying )
 			return;

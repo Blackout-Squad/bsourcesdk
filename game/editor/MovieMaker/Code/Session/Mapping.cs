@@ -72,19 +72,7 @@ partial class Session
 	{
 		while ( parentTrack is not null && propertyPath.Length > 0 )
 		{
-			var propertyName = propertyPath;
-
-			// TODO: Hack for anim graph parameters including periods
-
-			if ( parentTrack.TargetType != typeof( SkinnedModelRenderer.ParameterAccessor ) && propertyPath.IndexOf( '.' ) is var index and > -1 )
-			{
-				propertyName = propertyPath[..index];
-				propertyPath = propertyPath[(index + 1)..];
-			}
-			else
-			{
-				propertyPath = string.Empty;
-			}
+			var propertyName = PropertyPath.PopName( parentTrack.TargetType, ref propertyPath );
 
 			parentTrack = parentTrack.Children.FirstOrDefault( x => x.Name == propertyName );
 		}
@@ -211,19 +199,7 @@ partial class Session
 	{
 		while ( propertyPath.Length > 0 )
 		{
-			var propertyName = propertyPath;
-
-			// TODO: Hack for anim graph parameters including periods
-
-			if ( parentTrack.TargetType != typeof( SkinnedModelRenderer.ParameterAccessor ) && propertyPath.IndexOf( '.' ) is var index and > -1 )
-			{
-				propertyName = propertyPath[..index];
-				propertyPath = propertyPath[(index + 1)..];
-			}
-			else
-			{
-				propertyPath = string.Empty;
-			}
+			var propertyName = PropertyPath.PopName( parentTrack.TargetType, ref propertyPath );
 
 			parentTrack = GetOrCreateTrackCore( parentTrack, propertyName );
 		}
@@ -356,7 +332,7 @@ partial class Session
 	/// <summary>
 	/// Advance all bound <see cref="SkinnedModelRenderer"/>s by the given <paramref name="deltaTime"/>.
 	/// </summary>
-	public void AdvanceAnimations( MovieTime deltaTime )
+	private void PostApplyFrame( MovieTime deltaTime )
 	{
 		// Negative deltas aren't supported :(
 

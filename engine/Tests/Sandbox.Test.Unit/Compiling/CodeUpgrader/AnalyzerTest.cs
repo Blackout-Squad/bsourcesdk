@@ -11,17 +11,20 @@ public class AnalyzerTest<T> : IAnalyzerTest where T : DiagnosticAnalyzer, new()
 	/// <summary>
 	/// This code should trigger the diagnostic.
 	/// </summary>
-	public async Task TestWithMarkup( string code )
+	public async Task TestWithMarkup( string code, string globalConfig = null )
 	{
 		var test = new CSharpAnalyzerTest<T, Microsoft.CodeAnalysis.Testing.DefaultVerifier>
 		{
-			ReferenceAssemblies = ReferenceAssemblies.NetStandard.NetStandard20,
+			ReferenceAssemblies = TestReferences.None,
 			TestCode = code,
 		};
 
-		test.TestState.AdditionalReferences.Add( MetadataReference.CreateFromFile( typeof( Sandbox.Internal.GlobalGameNamespace ).Assembly.Location ) );
-		test.TestState.AdditionalReferences.Add( MetadataReference.CreateFromFile( typeof( Sandbox.ConCmdAttribute ).Assembly.Location ) );
-		test.TestState.AdditionalReferences.Add( MetadataReference.CreateFromFile( typeof( NetFlags ).Assembly.Location ) );
+		TestReferences.AddTo( test.TestState );
+
+		if ( globalConfig is not null )
+		{
+			test.TestState.AnalyzerConfigFiles.Add( ("/.globalconfig", $"is_global = true\n{globalConfig}\n") );
+		}
 
 		await test.RunAsync();
 	}

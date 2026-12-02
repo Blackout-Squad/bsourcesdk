@@ -6,6 +6,55 @@ namespace UITests;
 [DoNotParallelize] // Modfiies UI System Global
 public class StyleSelectorUsageTest
 {
+	/// <summary>
+	/// Axis lists survive stylesheet parsing, cascade to children and reset independently.
+	/// </summary>
+	[TestMethod]
+	public void VariableFontAxesCascade()
+	{
+		var root = new RootPanel();
+		root.StyleSheet.Parse( """.axes { font-variation-settings: "FILL" 0, 'GRAD' -12.5, 'FILL' 1; font-optical-sizing: none; }""" );
+		var parent = new Panel { Parent = root };
+		parent.AddClass( "axes" );
+		var child = new IconPanel( "favorite" ) { Parent = parent };
+		root.Layout();
+
+		var settings = child.ComputedStyle.FontVariationSettings.Value;
+		Assert.IsTrue( settings.TryGetValue( "FILL", out var fill ) );
+		Assert.AreEqual( 1f, fill );
+		Assert.IsTrue( settings.TryGetValue( "GRAD", out var grade ) );
+		Assert.AreEqual( -12.5f, grade );
+		Assert.IsFalse( settings.TryGetValue( "grad", out _ ) );
+		Assert.AreEqual( FontOpticalSizing.None, child.ComputedStyle.FontOpticalSizing );
+
+		// Moving a gallery slider changes the value while keeping the same axis tags.
+		var previousLayout = child._textBlock.InlineStyleHash;
+		Assert.IsTrue( parent.Style.Set( "font-variation-settings", "'FILL' 0, 'GRAD' -12.5" ) );
+		root.Layout();
+		Assert.AreNotEqual( previousLayout, child._textBlock.InlineStyleHash );
+
+		Assert.IsTrue( child.Style.Set( "font-variation-settings", "normal" ) );
+		Assert.IsFalse( child.Style.Set( "font-variation-settings", "'FILL' 1, 'bad' 1" ) );
+		root.Layout();
+		Assert.AreEqual( default( FontVariationSettings ), child.ComputedStyle.FontVariationSettings.Value );
+
+		Assert.IsTrue( child.Style.Set( "font", "initial" ) );
+		Assert.IsFalse( child.Style.Set( "font-optical-sizing", "2" ) );
+		root.Layout();
+		Assert.AreEqual( FontOpticalSizing.Auto, child.ComputedStyle.FontOpticalSizing );
+
+		Assert.IsTrue( child.Style.Set( "font", "inherit" ) );
+		Assert.IsFalse( child.Style.Set( "font-variation-settings", "'FILL' 1," ) );
+		root.Layout();
+		Assert.AreEqual( parent.ComputedStyle.FontVariationSettings, child.ComputedStyle.FontVariationSettings );
+		Assert.AreEqual( FontOpticalSizing.None, child.ComputedStyle.FontOpticalSizing );
+
+		Assert.IsTrue( child.Style.Set( "font", "32px Arial" ) );
+		root.Layout();
+		Assert.AreEqual( default( FontVariationSettings ), child.ComputedStyle.FontVariationSettings.Value );
+		Assert.AreEqual( FontOpticalSizing.Auto, child.ComputedStyle.FontOpticalSizing );
+	}
+
 	[TestMethod]
 	public void SingleClass()
 	{
@@ -716,6 +765,65 @@ public class StyleSelectorUsageTest
 		Assert.IsFalse( plain.Style.HasAfterElement );
 	}
 
+
+	[TestMethod]
+	public void NestedCombinators()
+	{
+		var r = new RootPanel();
+		r.StyleSheet.Parse( "section { .par > .kid { background-color: red; } .a + .b { background-color: lime; } .c ~ .d { background-color: blue; } }" );
+
+		var section = new Panel { Parent = r };
+		section.ElementName = "section";
+
+		var par = new Panel { Parent = section };
+		par.AddClass( "par" );
+
+		var kid = new Panel { Parent = par };
+		kid.AddClass( "kid" );
+
+		// A grandchild of .par, so > must not reach it
+		var grandkid = new Panel { Parent = kid };
+		grandkid.AddClass( "kid" );
+
+		var a = new Panel { Parent = section };
+		a.AddClass( "a" );
+		var b = new Panel { Parent = section };
+		b.AddClass( "b" );
+
+		var c = new Panel { Parent = section };
+		c.AddClass( "c" );
+		var spacer = new Panel { Parent = section };
+		var d = new Panel { Parent = section };
+		d.AddClass( "d" );
+
+		r.Layout();
+
+		Assert.AreEqual( new Color( 1, 0, 0, 1 ), kid.ComputedStyle.BackgroundColor.Value );
+		Assert.IsTrue( grandkid.ComputedStyle.IsDefault( "background-color" ) );
+		Assert.AreEqual( new Color( 0, 1, 0, 1 ), b.ComputedStyle.BackgroundColor.Value );
+		Assert.AreEqual( new Color( 0, 0, 1, 1 ), d.ComputedStyle.BackgroundColor.Value );
+	}
+
+	[TestMethod]
+	public void NestedChildOfBlock()
+	{
+		var r = new RootPanel();
+		r.StyleSheet.Parse( "section { > .kid { background-color: red; } }" );
+
+		var section = new Panel { Parent = r };
+		section.ElementName = "section";
+
+		var kid = new Panel { Parent = section };
+		kid.AddClass( "kid" );
+
+		var deep = new Panel { Parent = kid };
+		deep.AddClass( "kid" );
+
+		r.Layout();
+
+		Assert.AreEqual( new Color( 1, 0, 0, 1 ), kid.ComputedStyle.BackgroundColor.Value );
+		Assert.IsTrue( deep.ComputedStyle.IsDefault( "background-color" ) );
+	}
 }
 
 public class MySpecialPanel : Panel

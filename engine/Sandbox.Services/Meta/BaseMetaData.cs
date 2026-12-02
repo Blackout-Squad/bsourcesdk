@@ -16,6 +16,8 @@ namespace Sandbox.Services;
 [JsonDerivedType( typeof( ModelMetaData ), "model" )]
 [JsonDerivedType( typeof( MaterialMetaData ), "material" )]
 [JsonDerivedType( typeof( ClothingMetaData ), "clothing" )]
+[JsonDerivedType( typeof( SoundMetaData ), "vsnd" )]
+[JsonDerivedType( typeof( GameMetaData ), "game" )]
 public class BaseMetaData
 {
 	/// <summary>

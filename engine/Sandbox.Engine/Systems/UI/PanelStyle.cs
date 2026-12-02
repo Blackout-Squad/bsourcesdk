@@ -27,7 +27,11 @@ public sealed class PanelStyle : Styles
 
 	bool rulesChanged = true;
 
-	public override void Dirty() => isDirty = true;
+	public override void Dirty()
+	{
+		isDirty = true;
+		panel?.SetNeedsPreLayout();
+	}
 	internal bool IsDirty => isDirty;
 
 	internal PanelStyle( Panel panel )
@@ -49,7 +53,15 @@ public sealed class PanelStyle : Styles
 	/// ourself and our anscestors and then filter them by the broadphase. The broadphase is a check
 	/// against classes, element names and ids, things that don't change in a recursive way.
 	/// </summary>
-	StyleBlock[] StyleBlocks;
+	List<StyleBlock> _styleBlocks;
+
+	/// <summary>
+	/// Scratch set for de-duplicating candidate blocks. Rules build on worker threads, so one per
+	/// thread. Emptied around every gather: a block held here would keep its stylesheet's textures
+	/// alive, and a gather that threw would leave stale entries for the next one.
+	/// </summary>
+	[ThreadStatic]
+	static HashSet<StyleBlock> _seenBlocks;
 
 	/// <summary>
 	/// A hash of the things that are checked in the broadphase.
@@ -78,10 +90,11 @@ public sealed class PanelStyle : Styles
 	/// </summary>
 	internal void InvalidateBroadphase()
 	{
-		if ( StyleBlocks == null )
-			return;
-
-		StyleBlocks = null;
+		// Always walk the whole subtree. Stopping at a panel that happens to have no blocks built
+		// yet would leave its children holding rules from the old sheet, so a stylesheet swap only
+		// applied to part of the tree.
+		_styleBlocks = null;
+		panel.StyleSelectorsChanged( false, false );
 
 		foreach ( var child in panel.Children )
 		{
@@ -89,23 +102,33 @@ public sealed class PanelStyle : Styles
 		}
 	}
 
-	void BuildApplicableBlocks()
+	void BuildApplicableBlocks( Panel selectorTarget )
 	{
-		var list = new List<StyleBlock>();
+		_styleBlocks ??= new();
+		_styleBlocks.Clear();
 
 		// Gather only the rules indexed for our classes (plus the unindexed element/id/* rules) rather
 		// than scanning every rule. ::before/::after broadphase against their parent's classes.
-		var bp = ((IStyleTarget)panel).IsBeforeOrAfter ? panel.Parent : panel;
+		if ( selectorTarget == null ) return;
 
-		if ( bp != null )
+		var seen = _seenBlocks ??= new();
+		seen.Clear();
+
+		try
 		{
-			var seen = new HashSet<StyleBlock>();
+			for ( var p = panel; p != null; p = p.StyleParent )
+			{
+				var sheets = p.StyleSheet.List;
+				if ( sheets == null ) continue;
 
-			foreach ( var sheet in panel.AllStyleSheets )
-				sheet.GatherCandidates( bp._class, panel, seen, list );
+				foreach ( var sheet in sheets )
+					sheet.GatherCandidates( selectorTarget._class, panel, seen, _styleBlocks );
+			}
 		}
-
-		StyleBlocks = list.ToArray();
+		finally
+		{
+			seen.Clear();
+		}
 	}
 
 
@@ -118,19 +141,19 @@ public sealed class PanelStyle : Styles
 	{
 		activeRules?.Clear();
 
-		var hash = HashCode.Combine( panel.Id, panel.ElementName, panel.Classes );
-		if ( StyleBlocks == null || hash != broadPhaseHash )
+		bool isBeforeOrAfter = ((IStyleTarget)panel).IsBeforeOrAfter;
+		var selectorTarget = isBeforeOrAfter ? panel.Parent : panel;
+		var hash = selectorTarget is null ? 0 : HashCode.Combine( selectorTarget.Id, selectorTarget.ElementName, selectorTarget.ClassHash );
+		if ( _styleBlocks == null || hash != broadPhaseHash )
 		{
-			BuildApplicableBlocks();
+			BuildApplicableBlocks( selectorTarget );
 		}
 		broadPhaseHash = hash;
 
 		_hasBeforeElement = false;
 		_hasAfterElement = false;
 
-		bool isBeforeOrAfter = (panel as IStyleTarget).IsBeforeOrAfter;
-
-		foreach ( var c in StyleBlocks )
+		foreach ( var c in _styleBlocks )
 		{
 			//
 			// If we're not a ::before or ::after element, see if we have any styles with ::before or ::after elements.
@@ -198,17 +221,14 @@ public sealed class PanelStyle : Styles
 			LastActiveRules ??= new();
 			activeRules ??= new();
 
-			foreach ( var rule in activeRules )
-			{
-				if ( !LastActiveRules.Contains( rule ) )
-					OnRuleAdded( rule );
-			}
+			// Rules are ordered by cascade priority. Only the winning sound rule can trigger.
+			var soundIn = activeRules.LastOrDefault( x => x.Block.Styles.SoundIn != null );
+			if ( soundIn != null && !LastActiveRules.Contains( soundIn ) )
+				OnRuleAdded( soundIn );
 
-			foreach ( var rule in LastActiveRules )
-			{
-				if ( !activeRules.Contains( rule ) )
-					OnRuleRemoved( rule );
-			}
+			var soundOut = LastActiveRules.LastOrDefault( x => x.Block.Styles.SoundOut != null );
+			if ( soundOut != null && !activeRules.Contains( soundOut ) )
+				OnRuleRemoved( soundOut );
 
 			LastActiveRules.Clear();
 			LastActiveRules.AddRange( activeRules );
@@ -220,7 +240,7 @@ public sealed class PanelStyle : Styles
 		return true;
 	}
 
-	internal Styles BuildFinal( ref LayoutCascade cascade, out bool changed )
+	internal Styles BuildFinal( ref LayoutCascade cascade, out bool changed, out bool paintOnly )
 	{
 		var time = panel.TimeNow;
 		var timeDelta = panel.TimeDelta;
@@ -248,11 +268,19 @@ public sealed class PanelStyle : Styles
 		Final.From( Cached );
 		Final.ResolveCssWide( cascade.ParentStyles );
 		cascade.ApplyCascading( Final );
+		var needsDefaultFontSize = !Final.FontSize.HasValue;
 		Final.FillDefaults();
+
+		// Defaults are filled after scaling. Scale the fallback font too, but leave inherited
+		// and explicitly styled fonts alone - they're already in screen pixels.
+		if ( needsDefaultFontSize )
+			Length.Scale( ref Final._fontsize, cascade.Scale, true );
 
 		if ( Final.HasCurrentColor )
 			Final.ResolveCurrentColor( cascade.ParentStyles );
 
+		// Check before Run removes finished transitions. Their last tick also applies the target value.
+		paintOnly = !changed && panel.Transitions.HasAny && panel.Transitions.Entries.TrueForAll( entry => entry.Property is "opacity" or "transform" );
 		if ( panel.Transitions.Run( Final, time ) )
 		{
 			changed = true;
@@ -260,6 +288,7 @@ public sealed class PanelStyle : Styles
 
 		if ( Final.ApplyAnimation( panel ) )
 		{
+			paintOnly = false;
 			changed = true;
 		}
 
@@ -268,7 +297,7 @@ public sealed class PanelStyle : Styles
 
 	public override bool Set( string property, string value )
 	{
-		isDirty = true;
+		Dirty();
 
 		return base.Set( property, value );
 	}

@@ -11,6 +11,7 @@ using Sandbox.Interpolation;
 /// </summary>
 [JsonConverter( typeof( Sandbox.Internal.JsonConvert.RotationConverter ) )]
 [StructLayout( LayoutKind.Sequential )]
+[Description( "A quaternion rotation in 3D space. Unlike Angles, it cannot store multiple revolutions around an axis." )]
 public struct Rotation : System.IEquatable<Rotation>, IParsable<Rotation>, IInterpolator<Rotation>
 {
 	internal System.Numerics.Quaternion _quat;
@@ -484,7 +485,7 @@ public struct Rotation : System.IEquatable<Rotation>, IParsable<Rotation>, IInte
 	/// <summary>
 	/// Smoothly move towards the target rotation
 	/// </summary>
-	[ActionGraphNode( "rotation.smoothdamp" ), Pure, Group( "Math/Geometry/Rotation" )]
+	[Pure, Group( "Math/Geometry/Rotation" )]
 	public static Rotation SmoothDamp( Rotation current, in Rotation target, ref Vector3 velocity, float smoothTime, float deltaTime )
 	{
 		// If smoothing time is zero, directly jump to target (independent of timestep)
@@ -520,7 +521,7 @@ public struct Rotation : System.IEquatable<Rotation>, IParsable<Rotation>, IInte
 	{
 		normal = normal.Normal;
 
-		var axis = new Vector3[6];
+		Span<Vector3> axis = stackalloc Vector3[6];
 		axis[0] = Forward;
 		axis[1] = Left;
 		axis[2] = Up;
@@ -704,4 +705,10 @@ public struct Rotation : System.IEquatable<Rotation>, IParsable<Rotation>, IInte
 	{
 		return a.LerpTo( b, delta );
 	}
+
+	/// <summary>
+	/// Returns true if x, y, z and w are all finite, so neither NaN nor infinity
+	/// </summary>
+	[JsonIgnore]
+	public readonly bool IsFinite => float.IsFinite( x ) && float.IsFinite( y ) && float.IsFinite( z ) && float.IsFinite( w );
 }

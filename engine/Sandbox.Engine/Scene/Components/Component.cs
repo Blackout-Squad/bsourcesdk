@@ -6,6 +6,7 @@ using BlowoutTeamSoft.Engine.Enums;
 using BlowoutTeamSoft.Engine.Interfaces;
 using Sandbox.Engine.Extensions;
 using Sandbox.Internal;
+using Sandbox.Engine;
 using Sandbox.Utility;
 using System.Runtime.Serialization;
 using System.Text.Json.Serialization;
@@ -188,6 +189,10 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 
 	private void InternalOnAwake()
 	{
+		// A nested batch may have finished destroying this component after Awake was queued.
+		if ( GameObject is null )
+			return;
+
 		//
 		// If these trigger, it means they probably did new GameObject or something without an active scene
 		// which means the gameobject got created either on no scene, or on the wrong scene. This is remedied
@@ -297,7 +302,7 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 			return;
 
 		try { OnPreRender(); }
-		catch ( System.Exception e ) { Log.Error( e, $"Exception when calling 'OnPreRender' on {this}" ); }
+		catch ( System.Exception e ) { LogFrameException( e, "OnPreRender" ); }
 	}
 
 	private Action _onComponentUpdate;
@@ -316,7 +321,7 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 	public Action OnComponentUpdate
 	{
 		get => _onComponentUpdate;
-		set => SetUpdateAction<IUpdateSubscriber>( ref _onComponentUpdate, value, Scene.updateComponents );
+		set => SetUpdateAction( ref _onComponentUpdate, value, Scene.updateComponents, this is IUpdateSubscriber && UpdatesIn( Scene ) );
 	}
 
 	[Group( "Component" )]
@@ -324,7 +329,7 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 	public Action OnComponentFixedUpdate
 	{
 		get => _onComponentFixedUpdate;
-		set => SetUpdateAction<IFixedUpdateSubscriber>( ref _onComponentFixedUpdate, value, Scene.fixedUpdateComponents );
+		set => SetUpdateAction( ref _onComponentFixedUpdate, value, Scene.fixedUpdateComponents, this is IFixedUpdateSubscriber );
 	}
 
 	[Group( "Component" )]
@@ -368,10 +373,10 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 
 	/// <summary>
 	/// Replaces <paramref name="currentAction"/> with <paramref name="newAction"/>, and adds / removes this component
-	/// from the given <paramref name="updateSet"/>, depending on whether the new action is null, and this type implements
-	/// the given <typeparamref name="TSubscriber"/> interface.
+	/// from the given <paramref name="updateSet"/>, depending on whether the new action is null, unless <paramref name="listed"/>:
+	/// the component is on the set for its own update anyway (its subscriber interface, where the scene runs it).
 	/// </summary>
-	private void SetUpdateAction<TSubscriber>( ref Action currentAction, Action newAction, HashSetEx<Component> updateSet )
+	private void SetUpdateAction( ref Action currentAction, Action newAction, HashSetEx<Component> updateSet, bool listed )
 	{
 		var hadAction = currentAction is not null;
 		var hasAction = newAction is not null;
@@ -379,7 +384,7 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 		currentAction = newAction;
 
 		if ( !_enabledState ) return;
-		if ( this is TSubscriber || hadAction == hasAction ) return;
+		if ( listed || hadAction == hasAction ) return;
 
 		if ( hasAction )
 		{
@@ -411,11 +416,13 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 			_enabledState = false;
 			_enabled = false;
 			Scene.UnregisterComponent( this );
+		}
 
-			if ( ShouldExecute )
-			{
-				CallbackBatch.Add( CommonCallback.Disable, this, "OnDisabled" );
-			}
+		// A disable may still be queued in an outer batch. Pair the dispatched
+		// enable with a disable in the destroy batch before unlinking the component.
+		if ( _onEnabled && ShouldExecute )
+		{
+			CallbackBatch.Add( CommonCallback.Disable, this, "OnDisabled" );
 		}
 	}
 
@@ -428,8 +435,8 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 	[ActionGraphInclude]
 	public virtual void Reset()
 	{
-		var t = Game.TypeLibrary.GetType( GetType() );
-		var so = Game.TypeLibrary.GetSerializedObject( this );
+		var t = GlobalContext.Current.TypeLibrary.GetType( GetType() );
+		var so = GlobalContext.Current.TypeLibrary.GetSerializedObject( this );
 
 		foreach ( var field in t.Fields.Where( x => x.HasAttribute<PropertyAttribute>() ) )
 		{
@@ -522,7 +529,7 @@ public abstract partial class Component : IJsonConvert, IComponentLister, IValid
 
 	}
 
-	internal void OnParentChangedInternal( GameObject oldParent, GameObject newParent )
+	internal virtual void OnParentChangedInternal( GameObject oldParent, GameObject newParent )
 	{
 		OnParentChanged( oldParent, newParent );
 	}

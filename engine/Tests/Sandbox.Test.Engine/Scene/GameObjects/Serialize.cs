@@ -25,15 +25,11 @@ public class SerializeTest : SceneTest
 		_oldTypeLibrary = Game.TypeLibrary;
 		_oldNodeLibrary = Game.NodeLibrary;
 
-		TypeLibrary = new Sandbox.Internal.TypeLibrary();
-		TypeLibrary.AddAssembly( typeof( ModelRenderer ).Assembly, false );
-		TypeLibrary.AddAssembly( typeof( OldVersioningComponent ).Assembly, false );
-		TypeLibrary.AddAssembly( typeof( InheritedPropertyComponent ).Assembly, false );
+		// Engine + this assembly, built once and shared
+		TypeLibrary = SharedTypeLibrary.EngineAndTests;
 		JsonUpgrader.UpdateUpgraders( TypeLibrary );
 
-		NodeLibrary = new NodeLibrary( new TypeLoader( () => TypeLibrary ) );
-		NodeLibrary.AddAssembly( typeof( LogNodes ).Assembly );
-		NodeLibrary.AddAssembly( typeof( Scene ).Assembly ); // engine
+		NodeLibrary = SharedTypeLibrary.EngineAndTestsNodes;
 
 		Game.TypeLibrary = TypeLibrary;
 		Game.NodeLibrary = NodeLibrary;
@@ -339,7 +335,8 @@ public class SerializeTest : SceneTest
 	[TestMethod]
 	public void SerializeWithChildren()
 	{
-		using var scope = new Scene().Push();
+		var scene = new Scene();
+		using var scope = scene.Push();
 
 		var timer = new ScopeTimer( "Creation" );
 		var go1 = new GameObject();
@@ -384,6 +381,9 @@ public class SerializeTest : SceneTest
 		Assert.AreEqual( go1.Enabled, go2.Enabled );
 		Assert.AreEqual( go1.LocalTransform, go2.LocalTransform );
 		Assert.AreEqual( go2.Children.Count, childrenCount );
+
+		// Left to the finalizer, its 30,000 components would tear down during some later test
+		scene.Destroy();
 	}
 
 	[TestMethod]

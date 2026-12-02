@@ -5,7 +5,7 @@ namespace Editor.MeshEditor;
 /// <summary>
 /// Draw a cable path by placing points in the scene.
 /// </summary>
-[Title( "Cable" ), Icon( "cable" )]
+[Title( "Cable" ), Icon( "meshtools/primitve_tools/cable.png" )]
 public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 {
 	readonly List<Vector3> _points = [];
@@ -113,7 +113,7 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 		{
 			if ( component.GameObject.Components.Create( cableType ) is Component cable )
 			{
-				var localPoints = points.Select( x => x - component.GameObject.WorldPosition ).ToArray();
+				var localPoints = points.Select( x => component.WorldTransform.PointToLocal( ConstructionFrame.PointToWorld( x ) ) ).ToArray();
 				var serialized = cable.Serialize().AsObject();
 				serialized["Material"] = JsonNode.Parse( Json.Serialize( Tool.ActiveMaterial ) );
 				serialized["Size"] = JsonNode.Parse( Json.Serialize( Math.Max( 0.1f, Size ) ) );
@@ -147,6 +147,8 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 
 	public override void OnUpdate( SceneTrace trace )
 	{
+		UpdateConstructionFrame( trace );
+		using var scope = Gizmo.Scope( "ConstructionFrame", ConstructionFrame );
 		if ( _activeMaterial != Tool.ActiveMaterial )
 		{
 			_activeMaterial = Tool.ActiveMaterial;
@@ -215,7 +217,7 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 		for ( int i = 0; i < _points.Count; i++ )
 		{
 			var point = _points[i];
-			var size = 3.0f * Gizmo.Camera.Position.Distance( point ) / 1000.0f;
+			var size = GetPointSize( point, 3.0f );
 			Gizmo.Draw.Color = Color.White;
 			Gizmo.Draw.SolidSphere( point, size );
 		}
@@ -223,7 +225,7 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 		if ( _points.Count > 0 && TryGetPoint( trace, out var preview, out var normal ) && !Gizmo.HasHovered )
 		{
 			preview = ApplyPlacementOffset( preview, normal );
-			var size = 3.0f * Gizmo.Camera.Position.Distance( preview ) / 1000.0f;
+			var size = GetPointSize( preview, 3.0f );
 			Gizmo.Draw.Color = Color.White;
 			Gizmo.Draw.SolidSphere( preview, size );
 			Gizmo.Draw.Line( _points[^1], preview );
@@ -267,24 +269,10 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 
 	bool TryGetPoint( SceneTrace trace, out Vector3 point, out Vector3 normal )
 	{
-		var tr = trace.Run();
-		if ( tr.Hit )
-		{
-			point = tr.EndPosition;
-			normal = tr.Normal;
-			return true;
-		}
-
-		var ground = new Plane( Vector3.Up, 0.0f );
-		if ( ground.TryTrace( Gizmo.CurrentRay, out point, true ) )
-		{
-			normal = ground.Normal;
-			return true;
-		}
-
-		point = default;
-		normal = Vector3.Up;
-		return false;
+		if ( !TryGetPlacement( trace, out point, out normal ) ) return false;
+		if ( ConstructionFrame != Transform.Zero )
+			point = Gizmo.Snap( point, Vector3.One );
+		return true;
 	}
 
 	float[] BuildPathUvs( IReadOnlyList<Vector3> pathPoints, Material material )
@@ -406,7 +394,7 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 
 	public override Widget CreateWidget() => new CableEditorWidget( this );
 
-	[Range( 0.5f, 64f, slider: false ), Step( 0.5f ), Title( "Radius" ), WideMode]
+	[Range( 0.5f, 64f, slider: false ), Step( 0.5f ), Title( "Radius" ), WideMode, Description( "Controls the thickness of the cable." )]
 	public float Size
 	{
 		get;
@@ -418,7 +406,7 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 		}
 	} = 8f;
 
-	[Range( 3, 32, slider: false ), Step( 1 ), Title( "Subdivisions" ), WideMode]
+	[Range( 3, 32, slider: false ), Step( 1 ), Title( "Subdivisions" ), WideMode, Description( "Controls how many sides are used around the cable." )]
 	public int Subdivisions
 	{
 		get;
@@ -431,7 +419,7 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 		}
 	} = 8;
 
-	[Range( 0, 16, slider: false ), Step( 1 ), Title( "Spacing" ), WideMode]
+	[Range( 0, 16, slider: false ), Step( 1 ), Title( "Spacing" ), WideMode, Description( "Adds intermediate points between each placed point." )]
 	public int PathDetail
 	{
 		get;
@@ -444,7 +432,7 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 		}
 	} = 6;
 
-	[Range( -512f, 512f, slider: false ), Step( 0.5f ), Title( "Slack" ), WideMode]
+	[Range( -512f, 512f, slider: false ), Step( 0.5f ), Title( "Slack" ), WideMode, Description( "Adds sag or tension between placed points." )]
 	public float Slack
 	{
 		get;
@@ -497,8 +485,6 @@ public sealed class CableEditor( PrimitiveTool tool ) : PrimitiveEditor( tool )
 			group.Add( ControlSheetRow.Create( so.GetProperty( nameof( editor.Slack ) ) ) );
 			group.Add( ControlSheetRow.Create( so.GetProperty( nameof( editor.CapEnds ) ) ) );
 			group.Add( ControlSheetRow.Create( so.GetProperty( nameof( editor.OffsetFromSurface ) ) ) );
-
-			Layout.AddStretchCell();
 		}
 
 		[Shortcut( "editor.delete", "DEL", typeof( SceneViewWidget ) )]

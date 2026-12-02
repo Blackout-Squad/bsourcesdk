@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using System.IO;
 using System.Text.Json.Serialization;
 
@@ -12,31 +13,96 @@ public partial class Project
 	[JsonIgnore]
 	public bool HasCompiler => Compiler is not null || EditorCompiler is not null;
 
+	/// <summary>
+	/// The compiler for this project's game code, null when it has none. Internal so game code
+	/// can't see it - editor code reaches it through the Sandbox.Tools Project extensions.
+	/// </summary>
 	[JsonIgnore]
 	internal Compiler Compiler { get; private set; }
 
+	/// <summary>
+	/// The compiler for this project's editor code, null when it has none. Internal so game code
+	/// can't see it - editor code reaches it through the Sandbox.Tools Project extensions.
+	/// </summary>
 	[JsonIgnore]
 	internal Compiler EditorCompiler { get; private set; }
 
 	int lastCompilerHash;
 
 	// anything that means we need to re-create the compiler and recompile should be here
-	int CompilerHash => HashCode.Combine( Active, Current == this, Json.SerializeAsObject( Config.GetCompileSettings() ).ToJsonString(), Config.IsStandaloneOnly, Config.Org, Config.Ident, Config.Type, string.Join( ";", PackageReferences() ) );
+	int CompilerHash => HashCode.Combine( Active, Current == this, Json.SerializeAsObject( Config.GetCompileSettings() ).ToJsonString(), Config.IsStandaloneOnly, Config.Org, Config.Ident, Config.Type, string.Join( ";", PackageReferences().Concat( EditorPackageReferences() ).Select( x => x.FullIdent ) ) );
+
+	/// <summary>
+	/// Set by tools that override compile settings (such as ProjectBuild forcing Release mode)
+	/// so they neither load nor overwrite the editor's cached assemblies.
+	/// </summary>
+	internal static bool DisableAssemblyCache { get; set; }
+
+	/// <summary>
+	/// Set by tools that only build runtime code.
+	/// </summary>
+	internal static bool SkipEditorCompilation { get; set; }
 
 	/// <summary>
 	/// Whether to save/load compiled assemblies to disk.
 	/// </summary>
-	bool CacheAssemblies => IsBuiltIn && Application.IsRetail && Application.IsEditor;
+	bool CacheAssemblies => IsBuiltIn && Application.IsEditor && !Application.IsUnitTest && !DisableAssemblyCache;
 
 	/// <summary>
-	/// These package types should reference package.base
+	/// What a cached assembly was compiled from: this project's compile settings and code files, the code files of
+	/// every project the engine ships (built-in ones reference each other), and the engine's managed assemblies this
+	/// process loaded. Any difference compiles it again.
 	/// </summary>
-	private static HashSet<string> BaseReferencingTypes { get; } = new HashSet<string> { "game", "addon", "library" };
+	string CacheFingerprint( string engineCode )
+	{
+		var code = Stamps( [GetCodePath(), GetEditorPath()] );
+		var inputs = $"{Json.SerializeAsObject( Config.GetCompileSettings() ).ToJsonString()}\n{Sandbox.Engine.Protocol.Api}\n{EngineAssemblies.Value}{engineCode}{code}";
+		return Convert.ToHexString( System.Security.Cryptography.SHA256.HashData( System.Text.Encoding.UTF8.GetBytes( inputs ) ) );
+	}
+
+	static readonly Lazy<string> EngineAssemblies = new( () => Stamps( [EngineFileSystem.Root.GetFullPath( "bin/managed" )], "*.dll" ) );
+
+	static string EngineCode() => Stamps( new[] { "addons", "editor" }.Select( x => EngineFileSystem.Root.GetFullPath( x ) ).Where( Directory.Exists )
+		.SelectMany( Directory.EnumerateDirectories ).SelectMany( x => new[] { Path.Combine( x, "Code" ), Path.Combine( x, "Editor" ) } ) );
+
+	static string Stamps( IEnumerable<string> folders, string pattern = "*" )
+	{
+		// The enumeration fills in each file's size and time, so nothing is opened or queried again per file
+		var stamps = new System.Text.StringBuilder();
+		var files = folders.Where( Directory.Exists ).SelectMany( x => new DirectoryInfo( x ).EnumerateFiles( pattern, SearchOption.AllDirectories ) )
+			.Where( x => pattern != "*" || x.Name.EndsWith( ".cs", StringComparison.OrdinalIgnoreCase ) || x.Name.EndsWith( ".razor", StringComparison.OrdinalIgnoreCase ) );
+
+		foreach ( var file in files.OrderBy( x => x.FullName, StringComparer.OrdinalIgnoreCase ) )
+			stamps.AppendLine( $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}" );
+		return stamps.ToString();
+	}
+
+	/// <summary>
+	/// The fingerprint of what the compile in progress reads, taken before it reads anything: whatever changes during
+	/// it fails the next startup's check.
+	/// </summary>
+	string compileFingerprint;
+
+	internal static void TakeCacheFingerprints()
+	{
+		var projects = All.Where( x => x.CacheAssemblies ).ToList();
+		if ( projects.Count == 0 ) return;
+
+		var engineCode = EngineCode();
+		foreach ( var project in projects ) project.compileFingerprint = project.CacheFingerprint( engineCode );
+	}
+
+	internal static void WriteCacheFile( string path, Action<string> write )
+	{
+		var tmp = $"{path}.{Environment.ProcessId}.tmp";
+		write( tmp );
+		File.Move( tmp, path, true );
+	}
 
 	private void UpdateCompiler()
 	{
-		// Menu can be precompiled, load that and don't bother making a compiler if so
-		if ( LoadPrecompiled() )
+		// Use shipped assemblies when present.
+		if ( Active && LoadPrecompiled() )
 			return;
 
 		// Only update the compiler if the config has changed
@@ -53,6 +119,8 @@ public partial class Project
 		if ( HasCodePath() )
 		{
 			var compilerSettings = Config.GetCompileSettings();
+			if ( IsRetailGameClient && Config.Type is ("game" or "menu" or "library" or "addon" or "mount") )
+				compilerSettings.ReleaseMode = Compiler.ReleaseMode.Release;
 
 			if ( Config.Type == "tool" )
 			{
@@ -73,7 +141,7 @@ public partial class Project
 				}
 			}
 
-			if ( Config.Type == "game" )
+			if ( Config.Type is "game" or "menu" )
 			{
 				compilerSettings.IgnoreFolders.Add( "editor" );
 				compilerSettings.IgnoreFolders.Add( "unittest" );
@@ -92,17 +160,13 @@ public partial class Project
 			var compilerName = $"{Config.Org}.{Config.Ident}".Trim( '.' );
 			var codePath = GetCodePath();
 
-			if ( compilerName == "local.base" ) compilerName = "base";
 			if ( compilerName == "local.toolbase" ) compilerName = "toolbase";
 
 			Log.Trace( $"Create Compiler `{compilerName}`" );
 
 			Compiler = CompileGroup.CreateCompiler( compilerName, codePath, compilerSettings );
-
-			if ( BaseReferencingTypes.Contains( Config.Type ) && compilerName != "base" )
-			{
-				Compiler.AddBaseReference();
-			}
+			if ( UseBundledGameCache )
+				Compiler.LoadCachedAssembly = LoadCachedGameAssembly;
 
 			Compiler.GeneratedCode.AppendLine( $"global using Microsoft.AspNetCore.Components;" );
 			Compiler.GeneratedCode.AppendLine( $"global using Microsoft.AspNetCore.Components.Rendering;" );
@@ -147,6 +211,25 @@ public partial class Project
 				Compiler.AddReference( reference );
 			}
 
+			//
+			// If we have a parent package, set up the reference provider so the
+			// compiler can resolve the parent package's types. The addon's own
+			// ActivePackage Lookup() will find the parent in the other active packages.
+			//
+			if ( Config.Type == "addon" )
+			{
+				var parentPackage = Config.GetMetaOrDefault<string>( "ParentPackage", null );
+				if ( !string.IsNullOrWhiteSpace( parentPackage ) && Package.TryParseIdentParts( parentPackage, out var parentParts ) )
+				{
+					var currentAp = PackageManager.Find( Config.FullIdent );
+					if ( currentAp is not null )
+					{
+						CompileGroup.ReferenceProvider = currentAp;
+						Compiler.AddReference( $"package.{parentParts.org}.{parentParts.package}" );
+					}
+				}
+			}
+
 			Compiler.WatchForChanges();
 		}
 
@@ -154,7 +237,7 @@ public partial class Project
 		{
 			// update editor compiler if we're running in the editor
 
-			if ( Config.Type == "game" || Config.Type == "library" || Config.Type == "addon" )
+			if ( Config.Type is "game" or "menu" or "library" or "addon" or "mount" )
 			{
 				UpdateEditorCompiler();
 			}
@@ -163,11 +246,12 @@ public partial class Project
 		if ( CacheAssemblies )
 		{
 			// see if we've got cached assemblies from a previous compile
+			var fingerprint = CacheFingerprint( EngineCode() );
 			foreach ( var compiler in new[] { Compiler, EditorCompiler } )
 			{
 				if ( compiler is null ) continue;
 
-				LoadCachedAssembly( compiler );
+				LoadCachedAssembly( compiler, fingerprint );
 
 				if ( compiler.BuildSuccess )
 					compiler.Group.ClearForRecompile( compiler );
@@ -175,13 +259,14 @@ public partial class Project
 		}
 	}
 
-	private bool LoadCachedAssembly( Compiler compiler )
+	private bool LoadCachedAssembly( Compiler compiler, string fingerprint )
 	{
 		try
 		{
 			string directory = Path.Combine( GetRootPath(), ".sbox", "bin" );
 			string binPath = Path.Combine( directory, $"{compiler.AssemblyName}.dll" );
-			if ( !File.Exists( binPath ) )
+			string fingerprintPath = Path.Combine( directory, $"{compiler.AssemblyName}.fingerprint" );
+			if ( !File.Exists( binPath ) || !File.Exists( fingerprintPath ) || File.ReadAllText( fingerprintPath ) != fingerprint )
 				return false;
 
 			byte[] bytes = File.ReadAllBytes( binPath );
@@ -241,20 +326,6 @@ public partial class Project
 
 			AssemblyFileSystem.CreateDirectory( "/.bin" );
 
-			if ( Config.FullIdent == "local.base" )
-			{
-				// package.base gets sent to clients, so we need to have a .cll
-				string cllPath = Path.Combine( directory, $"{compiler.AssemblyName}.cll" );
-				if ( !File.Exists( cllPath ) )
-					return false;
-
-				byte[] cllBytes = File.ReadAllBytes( cllPath );
-				if ( cllBytes is null )
-					return false;
-
-				AssemblyFileSystem.WriteAllBytes( $"/.bin/{compiler.AssemblyName}.cll", cllBytes );
-			}
-
 			// All good, swap in the assembly
 			compiler.UpdateFromAssembly( bytes );
 			AssemblyFileSystem.WriteAllBytes( $"/.bin/{compiler.AssemblyName}.dll", bytes );
@@ -269,9 +340,23 @@ public partial class Project
 
 	IEnumerable<Package> PackageReferences()
 	{
-		if ( (Config.Type == "game" || Config.Type == "addon") && !IsBuiltIn )
+		if ( Config.Type is "game" or "addon" or "mount" )
 		{
 			foreach ( var library in Project.Libraries.Where( x => x.HasCodePath() ) )
+			{
+				yield return library.Package;
+			}
+		}
+	}
+
+	/// <summary>
+	/// Libraries whose editor code the editor compiler references.
+	/// </summary>
+	IEnumerable<Package> EditorPackageReferences()
+	{
+		if ( Config.Type is "game" or "addon" or "mount" )
+		{
+			foreach ( var library in Project.Libraries.Where( x => x.HasEditorPath() ) )
 			{
 				yield return library.Package;
 			}
@@ -286,16 +371,16 @@ public partial class Project
 		EditorCompiler?.Dispose();
 		EditorCompiler = null;
 
-		if ( !Active )
+		if ( !Active || SkipEditorCompilation )
 			return;
 
-		// Horrific, but Current isn't avaliable yet, so this is the only way to tell if we're in the menu project
-		var path = Sandbox.Utility.CommandLine.GetSwitch( "-project", "" ).TrimQuoted();
-		var isMenu = path.EndsWith( "menu\\.sbproj" );
-
-		// only want menu editor code if we're in the menu project
-		if ( Config.Ident == "menu" && !isMenu )
-			return;
+		// Current isn't assigned during startup yet. Only compile menu editor code when that project is open.
+		if ( Config.Type == "menu" )
+		{
+			var path = Sandbox.Utility.CommandLine.GetSwitch( "-project", "" ).TrimQuoted();
+			if ( !string.Equals( NormalizeConfigFilePath( path ), ConfigFilePath, StringComparison.OrdinalIgnoreCase ) )
+				return;
+		}
 
 		if ( !HasEditorPath() )
 			return;
@@ -316,7 +401,6 @@ public partial class Project
 			EditorCompiler.AddReference( Compiler );
 		}
 
-		EditorCompiler.AddBaseReference();
 		EditorCompiler.AddToolBaseReference();
 
 		EditorCompiler.AddReference( "Sandbox.Tools" );
@@ -342,13 +426,9 @@ public partial class Project
 			EditorCompiler.AddReference( reference );
 		}
 
-		if ( (Config.Type == "game" || Config.Type == "addon") && !IsBuiltIn )
+		foreach ( var reference in EditorPackageReferences() )
 		{
-			// editor libraries
-			foreach ( var library in Libraries.Where( x => x.HasEditorPath() ) )
-			{
-				EditorCompiler.AddEditorReference( library.Package );
-			}
+			EditorCompiler.AddEditorReference( reference );
 		}
 
 		EditorCompiler.AddReference( "package.local.actiongraph" );
@@ -356,6 +436,7 @@ public partial class Project
 		EditorCompiler.AddReference( "package.local.moviemaker" );
 		EditorCompiler.AddReference( "package.local.hammer" );
 		EditorCompiler.AddReference( "package.local.dooeditor" );
+		EditorCompiler.AddReference( "package.local.animgraph" );
 
 		foreach ( var reference in compilerSettings.DistinctAssemblyReferences )
 		{
@@ -414,8 +495,11 @@ public partial class Project
 						string binPath = Path.Combine( project.GetRootPath(), ".sbox", "bin" );
 						Directory.CreateDirectory( binPath );
 
-						File.WriteAllBytes( Path.Combine( binPath, $"{assembly.Compiler.AssemblyName}.dll" ), assembly.AssemblyData );
-						File.WriteAllBytes( Path.Combine( binPath, $"{assembly.Compiler.AssemblyName}.cll" ), cll );
+						var fingerprint = Path.Combine( binPath, $"{assembly.Compiler.AssemblyName}.fingerprint" );
+						File.Delete( fingerprint );
+						WriteCacheFile( Path.Combine( binPath, $"{assembly.Compiler.AssemblyName}.dll" ), x => File.WriteAllBytes( x, assembly.AssemblyData ) );
+						WriteCacheFile( Path.Combine( binPath, $"{assembly.Compiler.AssemblyName}.cll" ), x => File.WriteAllBytes( x, cll ) );
+						if ( project.compileFingerprint is not null ) WriteCacheFile( fingerprint, x => File.WriteAllText( x, project.compileFingerprint ) );
 					}
 					catch ( Exception ex )
 					{
@@ -435,12 +519,12 @@ public partial class Project
 	}
 
 	/// <summary>
-	/// Loads precompiled assemblies that might exist (menu) as long as we're not in editor or headless or anything
+	/// Loads the project's shipped code in the game client.
 	/// </summary>
 	private bool LoadPrecompiled()
 	{
-		// Don't use precompiled in editor or any sort of headless
-		if ( Application.IsEditor || Application.IsUnitTest || Application.IsHeadless )
+		// The retail client validates bundled game caches against the local source.
+		if ( Application.IsEditor || Application.IsUnitTest || Application.IsHeadless || UseBundledGameCache )
 			return false;
 
 		var assemblyPath = Path.Combine( GetRootPath(), ".bin" );
@@ -450,7 +534,7 @@ public partial class Project
 		}
 
 		var assemblies = Directory.EnumerateFiles( assemblyPath, "*.dll" );
-		if ( assemblies.Count() == 0 )
+		if ( !assemblies.Any() )
 		{
 			return false;
 		}
@@ -462,5 +546,70 @@ public partial class Project
 		}
 
 		return true;
+	}
+
+	static bool IsRetailGameClient => Application.IsRetail && !Application.IsEditor && !Application.IsUnitTest &&
+		!Application.IsHeadless && !Application.IsStandalone;
+
+	bool UseBundledGameCache => IsRetailGameClient && IsBundledGame();
+
+	internal bool IsBundledGame()
+	{
+		if ( Config.Type != "game" || Config.Org != "facepunch" || Config.Ident is not ("sandbox" or "benchmark") )
+			return false;
+
+		var path = EngineFileSystem.Root.GetFullPath( $"addons/{Config.Ident}/{Config.Ident}.sbproj" );
+		var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+		return string.Equals( ConfigFilePath, NormalizeConfigFilePath( path ), comparison );
+	}
+
+	internal async Task<string> GetBuiltGameAssemblyCachePathAsync( string binPath, byte[] archive )
+	{
+		var references = await Compiler.BuildReferencesAsync( Compiler.Output.Archive );
+		return GetGameAssemblyCachePath( binPath, archive, references );
+	}
+
+	static string GetGameAssemblyCachePath( string binPath, byte[] archive, IReadOnlyList<PortableExecutableReference> references )
+	{
+		var toolchain = new[]
+		{
+			typeof( Project ).Module.ModuleVersionId,
+			typeof( Compiler ).Module.ModuleVersionId,
+			typeof( Sandbox.Generator.Processor ).Module.ModuleVersionId,
+			typeof( Sandbox.Razor.RazorProcessor ).Module.ModuleVersionId,
+			typeof( Microsoft.CodeAnalysis.Compilation ).Module.ModuleVersionId,
+			typeof( Microsoft.CodeAnalysis.CSharp.CSharpCompilation ).Module.ModuleVersionId
+		};
+		var modules = references.SelectMany( x => ((Microsoft.CodeAnalysis.AssemblyMetadata)x.GetMetadata()).GetModules() );
+		var versions = toolchain.Concat( modules.Select( x => x.GetModuleVersionId() ) ).Order();
+		var compilerKey = Sandbox.Utility.Crc64.FromString( string.Join( '|', versions ) );
+		var crc = Sandbox.Utility.Crc64.FromBytes( archive );
+		return Path.Combine( binPath, $"{compilerKey:x16}-{crc:x16}" );
+	}
+
+	byte[] LoadCachedGameAssembly( CodeArchive archive, IReadOnlyList<PortableExecutableReference> references )
+	{
+		var binPath = Path.Combine( GetRootPath(), ".bin" );
+		if ( !Directory.Exists( binPath ) )
+			return null;
+
+		var bytes = archive.Serialize();
+		var directory = GetGameAssemblyCachePath( binPath, bytes, references );
+		var assemblyPath = Path.Combine( directory, $"package.{archive.CompilerName}.dll" );
+		var archivePath = Path.ChangeExtension( assemblyPath, ".cll" );
+		if ( !File.Exists( assemblyPath ) || !File.Exists( archivePath ) )
+			return null;
+
+		try
+		{
+			return bytes.AsSpan().SequenceEqual( File.ReadAllBytes( archivePath ) )
+				? File.ReadAllBytes( assemblyPath )
+				: null;
+		}
+		catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException )
+		{
+			Log.Trace( $"Could not read the cached assembly for {Config.FullIdent}: {e.Message}" );
+			return null;
+		}
 	}
 }

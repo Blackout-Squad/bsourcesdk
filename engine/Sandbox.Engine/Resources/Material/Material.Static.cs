@@ -1,5 +1,6 @@
 using NativeEngine;
 using System.IO;
+using System.Runtime.CompilerServices;
 
 namespace Sandbox;
 
@@ -8,6 +9,14 @@ namespace Sandbox;
 /// </summary>
 public sealed partial class Material : Resource
 {
+	/// <summary>
+	/// Initializes all built-in UI materials during startup, before rendering can create an active context.
+	/// </summary>
+	internal static void Preload()
+	{
+		RuntimeHelpers.RunClassConstructor( typeof( UI ).TypeHandle );
+	}
+
 	/// <summary>
 	/// Create a new empty material at runtime.
 	/// </summary>
@@ -23,10 +32,44 @@ public sealed partial class Material : Resource
 		// Prevent reentrency
 		if ( Graphics.IsActive ) throw new System.Exception( "Material.Create cannot be called during rendering." );
 
-		return FromNative( MaterialSystem2.CreateRawMaterial( materialName, shader, anonymous ) );
+		var material = FromNative( MaterialSystem2.CreateRawMaterial( materialName, shader, anonymous ) );
+		if ( material is not null ) material.IsRuntime = true;
+		return material;
+	}
+
+	/// <summary>
+	/// Create a new empty material at runtime from a shader, which can be an anonymous one from
+	/// <see cref="Shader.CompileAsync(string, System.Threading.CancellationToken)"/>.
+	/// </summary>
+	/// <param name="materialName">Name of the new material.</param>
+	/// <param name="shader">Shader that the new material will use.</param>
+	/// <param name="anonymous">If false, material can be found by name.</param>
+	/// <returns>The new material.</returns>
+	public static Material Create( string materialName, Shader shader, bool anonymous = true )
+	{
+		ArgumentNullException.ThrowIfNull( shader );
+
+		if ( !shader.IsAnonymous )
+			return Create( materialName, shader.ResourcePath, anonymous );
+
+		ThreadSafe.AssertIsMainThread();
+
+		if ( Graphics.IsActive ) throw new System.Exception( "Material.Create cannot be called during rendering." );
+
+		var material = FromNative( MaterialSystem2.CreateRawMaterialFromShader( materialName, shader.native, anonymous ) );
+		if ( material is not null )
+		{
+			material.anonymousShader = shader;
+			material.IsRuntime = true;
+		}
+
+		return material;
 	}
 
 	static Dictionary<string, Material> shaderMaterials = new Dictionary<string, Material>( StringComparer.OrdinalIgnoreCase );
+
+	// Anonymous shaders have no path to key by, and their material shouldn't keep them alive
+	static readonly ConditionalWeakTable<Shader, Material> anonymousShaderMaterials = new();
 
 	/// <summary>
 	/// Get an empty material based on the specified shader. This will cache the material so that subsequent calls
@@ -34,8 +77,11 @@ public sealed partial class Material : Resource
 	/// </summary>
 	public static Material FromShader( Shader shader )
 	{
-		if ( shader == null )
+		if ( Application.IsShuttingDown || shader == null )
 			return null;
+
+		if ( shader.IsAnonymous )
+			return anonymousShaderMaterials.GetValue( shader, x => Create( $"__shader_{x.ResourcePath.NormalizeFilename( false ).Replace( "/", "_" )}.vmat", x ) );
 
 		var shaderPath = shader.ResourcePath.NormalizeFilename( false ).Replace( "/", "_" );
 		if ( shaderMaterials.TryGetValue( shaderPath, out var material ) )
@@ -54,6 +100,9 @@ public sealed partial class Material : Resource
 	/// </summary>
 	public static Material FromShader( string path )
 	{
+		if ( Application.IsShuttingDown )
+			return null;
+
 		var pathSpan = path.AsSpan();
 		var shaderDirSpan = Path.GetDirectoryName( pathSpan );
 		var shaderNameSpan = Path.GetFileNameWithoutExtension( pathSpan );

@@ -30,6 +30,13 @@ public sealed partial class PlayerController : Component
 	public float Headroom { get; set; }
 
 
+	static readonly ProfileScope CpuPreInput = new( "PlayerController.PreInput" );
+	static readonly ProfileScope CpuLook = new( "PlayerController.Look" );
+	static readonly ProfileScope CpuCameraInput = new( "PlayerController.CameraInput" );
+	static readonly ProfileScope CpuAnimation = new( "PlayerController.Animation" );
+	static readonly ProfileScope CpuHeadroom = new( "PlayerController.Headroom" );
+	static readonly ProfileScope CpuInputMove = new( "PlayerController.InputMove" );
+
 	protected override void OnUpdate()
 	{
 		UpdateGroundEyeRotation();
@@ -41,26 +48,23 @@ public sealed partial class PlayerController : Component
 
 		if ( !IsProxy )
 		{
-			GameObject.RunEvent<IEvents>( x => x.PreInput() );
+			using ( CpuPreInput.Start() ) GameObject.RunEvent<IEvents>( x => x.PreInput() );
 
 			if ( UseLookControls )
 			{
+				using var look = CpuLook.Start();
 				UpdateEyeAngles();
 				UpdateLookAt();
 			}
 
-			if ( UseCameraControls )
-			{
-				UpdateCameraPosition();
-			}
+			using ( CpuCameraInput.Start() ) UpdateCameraInput();
 
 			UpdateEyeTransform();
 		}
 
-		UpdateBodyVisibility();
-
 		if ( UseAnimatorControls && Renderer.IsValid() )
 		{
+			using var animation = CpuAnimation.Start();
 			UpdateAnimation( Renderer );
 		}
 	}
@@ -68,17 +72,24 @@ public sealed partial class PlayerController : Component
 	protected override void OnFixedUpdate()
 	{
 		if ( Scene.IsEditor ) return;
+		// Seats disable the body, so mode changes cannot rely on physics callbacks alone.
+		if ( !Body.Enabled ) ChooseBestMoveMode();
 
-		UpdateHeadroom();
-		UpdateFalling();
+		using ( CpuHeadroom.Start() )
+		{
+			UpdateHeadroom();
+			UpdateFalling();
+		}
 
 		prevPosition = WorldPosition;
 
 		if ( IsProxy ) return;
 		if ( !UseInputControls ) return;
 
+		using var inputMove = CpuInputMove.Start();
 		InputMove();
-		UpdateDucking( Input.Down( "duck" ) );
+		if ( !string.IsNullOrWhiteSpace( DuckButton ) )
+			UpdateDuckInput( Input.Down( DuckButton ) );
 		InputJump();
 
 		UpdateEyeTransform();
@@ -86,7 +97,8 @@ public sealed partial class PlayerController : Component
 
 	void UpdateHeadroom()
 	{
-		var tr = TraceBody( WorldPosition + Vector3.Up * CurrentHeight * 0.5f, WorldPosition + Vector3.Up * (100 + CurrentHeight * 0.5f), 0.75f, 0.5f );
+		var up = UpDirection;
+		var tr = TraceBody( WorldPosition + up * CurrentHeight * 0.5f, WorldPosition + up * (100 + CurrentHeight * 0.5f), 0.75f, 0.5f );
 		Headroom = tr.Distance;
 	}
 
@@ -106,10 +118,11 @@ public sealed partial class PlayerController : Component
 		if ( !IsOnGround || _wasFalling )
 		{
 			var fallDelta = WorldPosition - prevPosition;
-			if ( fallDelta.z < 0.0f )
+			var fallDistanceDelta = fallDelta.Dot( UpDirection );
+			if ( fallDistanceDelta < 0.0f )
 			{
 				_wasFalling = true;
-				fallDistance -= fallDelta.z;
+				fallDistance -= fallDistanceDelta;
 			}
 		}
 

@@ -51,30 +51,40 @@ internal class StartupFailedPopup : BaseWindow
 		Log.Warning( $"Errors when loading '{project}'" );
 
 		var popup = new StartupFailedPopup( project );
-		popup.SetParent( EditorSplashScreen.Singleton );
+
+		// The splash is an SDL window, so it can't be the parent of a Qt dialog.
+		// Hide it while the application-modal error dialog owns startup.
+		EditorSplashScreen.Singleton?.Hide();
 		popup.SetModal( true, true );
+		popup.CenterWindow();
 		popup.Show();
 
-		Native.QApp.alert( popup.Parent._widget, 5000 ); // flash for 5 sec
+		Native.QApp.alert( popup._widget, 5000 ); // flash for 5 sec
 
 		g_pToolFramework2.SetStallMonitorMainThreadWindow( popup._widget );
 
-		while ( !popup.ContinueLoadTask.IsCompleted )
+		try
 		{
-			// we're calling this from a blocking task on the startup flow, so manually keep UI alive and responsive
-			Application.Spin();
-			Native.QApp.processEvents();
+			while ( !popup.ContinueLoadTask.IsCompleted )
+			{
+				// we're calling this from a blocking task on the startup flow, so manually keep UI alive and responsive
+				Application.Spin();
+				Native.QApp.processEvents();
 
-			// monitor for code changes, so we can recompile and reevaluate the state of things
-			FileWatch.Tick();
-			Project.Tick();
+				// monitor for code changes, so we can recompile and reevaluate the state of things
+				FileWatch.Tick();
+				Project.Tick();
 
-			await Task.Yield();
+				await Task.Yield();
+			}
+
+			return await popup.ContinueLoadTask;
 		}
-
-		g_pToolFramework2.SetStallMonitorMainThreadWindow( EditorSplashScreen.Singleton._widget );
-
-		return await popup.ContinueLoadTask;
+		finally
+		{
+			EditorSplashScreen.Singleton?.Show();
+			EditorSplashScreen.RestoreStallMonitor();
+		}
 	}
 
 	void Refresh()
@@ -117,7 +127,7 @@ internal class StartupFailedPopup : BaseWindow
 		var sb = new System.Text.StringBuilder();
 		foreach ( var diag in errors )
 		{
-			sb.AppendLine( diag.ToString() );
+			sb.AppendLine( diag.FormatForClipboard() );
 		}
 
 		EditorUtility.Clipboard.Copy( sb.ToString() );
@@ -176,11 +186,10 @@ file class DiagnosticWidget : Widget
 
 		Cursor = CursorShape.Finger;
 
-		var span = diag.Location.GetLineSpan();
-		var mappedSpan = diag.Location.GetMappedLineSpan();
+		var mappedSpan = diag.GetDisplayLocation().GetMappedLineSpan();
 
 		// Path can be null if the spans are not valid (not related to a file)
-		FilePath = mappedSpan.HasMappedPath ? mappedSpan.Path : span.Path;
+		FilePath = mappedSpan.Path;
 		LineNumber = mappedSpan.Span.Start.Line + 1;
 		CharNumber = mappedSpan.Span.Start.Character + 1;
 
@@ -194,11 +203,14 @@ file class DiagnosticWidget : Widget
 			WordWrap = true,
 		}, 1 ).SetStyles( "background-color: transparent;" );
 
-		Layout.Add( new Label( $"{System.IO.Path.GetFileName( FilePath )}:{LineNumber}" )
+		if ( mappedSpan.IsValid )
 		{
-			Alignment = TextFlag.RightTop,
-			TranslucentBackground = true,
-		} ).SetStyles( $"color: {Color.White.WithAlpha( 0.5f ).Hex}; background-color: transparent;" );
+			Layout.Add( new Label( $"{System.IO.Path.GetFileName( FilePath )}:{LineNumber}" )
+			{
+				Alignment = TextFlag.RightTop,
+				TranslucentBackground = true,
+			} ).SetStyles( $"color: {Color.White.WithAlpha( 0.5f ).Hex}; background-color: transparent;" );
+		}
 	}
 
 	protected override void OnPaint()
@@ -253,7 +265,7 @@ file class DiagnosticWidget : Widget
 		menu.AddSeparator();
 		menu.AddOption( $"Copy", "content_paste", () =>
 		{
-			EditorUtility.Clipboard.Copy( Diagnostic.ToString() );
+			EditorUtility.Clipboard.Copy( Diagnostic.FormatForClipboard() );
 		} );
 
 		menu.OpenAtCursor();

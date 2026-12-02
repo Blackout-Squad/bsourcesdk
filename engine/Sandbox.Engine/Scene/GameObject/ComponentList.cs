@@ -1,5 +1,8 @@
 ﻿using BlowoutTeamSoft.Engine.Interfaces;
 using System.Collections.Generic;
+using Sandbox.Engine;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 
 namespace Sandbox;
 
@@ -88,8 +91,14 @@ public enum FindMode
 	EverythingInDescendants = Enabled | Disabled | InDescendants,
 }
 
+/// <summary>
+/// Provides access to a game object's components and methods to create and find them.
+/// </summary>
+[Expose]
 public class ComponentList
 {
+	static readonly ProfileScope CpuCreate = new( "Component.Create" );
+
 	readonly GameObject go;
 
     /// <summary>
@@ -127,6 +136,7 @@ public class ComponentList
 	/// </summary>
 	public Component Create( TypeDescription type, bool startEnabled = true )
 	{
+		using var cpu = CpuCreate.Start();
 		if ( !type.TargetType.IsAssignableTo( typeof( Component ) ) )
 			return null;
 
@@ -173,11 +183,8 @@ public class ComponentList
 			return default;
 		}
 
-		_list.Add( t );
-
 		if ( t is Component component )
 		{
-			go.OnComponentAdded( component );
 			component.GameObject = go;
 			_list.Add( t );
 
@@ -201,12 +208,12 @@ public class ComponentList
 	/// </summary>
 	public T Create<T>( bool startEnabled = true ) where T : IBlowoutGameSystem, new()
 	{
+		using var cpu = CpuCreate.Start();
 		using var batch = CallbackBatch.Batch();
 		var t = new T();
 
 		if ( t is Component component )
 		{
-			go.OnComponentAdded( component );
 			component.GameObject = go;
 			_list.Add( t );
 
@@ -232,11 +239,17 @@ public class ComponentList
 	/// </summary>
 	internal IBlowoutGameSystem Create( Type type, bool startEnabled = true )
 	{
+		using var cpu = CpuCreate.Start();
 		if ( !type.IsAssignableTo( typeof( IBlowoutGameSystem ) ) )
 			return null;
 
 		using var batch = CallbackBatch.Batch();
-		var t = (IBlowoutGameSystem)Activator.CreateInstance( type );
+
+		// TypeLibrary caches a compiled parameterless factory, much cheaper than Activator.CreateInstance
+		// BlowoutTeamSoft: non-component game systems are created directly
+		var t = type.IsAssignableTo( typeof( Component ) )
+			? GlobalContext.Current.TypeLibrary?.GetType( type )?.Create<Component>() ?? (Component)Activator.CreateInstance( type )
+			: (IBlowoutGameSystem)Activator.CreateInstance( type );
 
 		if ( t is Component component )
 		{
@@ -264,7 +277,9 @@ public class ComponentList
 	/// </summary>
 	public T Get<T>( FindMode search )
 	{
-		return GetAll<T>( search ).FirstOrDefault();
+		if ( go.IsDestroyed ) return default;
+
+		return TryFindFirst<T>( search, out var found ) ? found : default;
 	}
 
 	/// <summary>
@@ -293,17 +308,101 @@ public class ComponentList
 	/// </summary>
 	public IEnumerable<T> GetAll<T>( FindMode find = FindMode.InSelf | FindMode.Enabled | FindMode.InDescendants )
 	{
-		if ( go.IsDestroyed ) return Enumerable.Empty<T>();
+		if ( go.IsDestroyed
+			|| (find.Contains( FindMode.Enabled ) && !find.Contains( FindMode.Disabled ) && !go.Enabled)
+			|| (Count == 0 && go.Children.Count == 0 && (find & (FindMode.InParent | FindMode.InAncestors)) == 0) )
+			return Enumerable.Empty<T>();
 
-		var results = new List<T>( 16 );
+		// Collected on the stack, handed out as an exact-size array: nothing found allocates nothing
+		var results = new GetAllResults<T>();
+		CollectAll( ref results, find );
+		return results.ToArray();
+	}
 
-		CollectAll( results, find );
+	const int GetAllInline = 16;
 
-		return results;
+	[InlineArray( GetAllInline )]
+	struct GetAllBuffer<T>
+	{
+		T _element;
+	}
+
+	// The first 16 results go into a buffer on the stack, more into an array rented from the shared pool.
+	// Given a list, everything goes into the list instead.
+	struct GetAllResults<T>
+	{
+		readonly List<T> _list;
+		GetAllBuffer<T> _inline;
+		T[] _rented;
+		int _count;
+
+		internal GetAllResults( List<T> list ) => _list = list;
+
+		internal void Add( T item )
+		{
+			if ( _list is not null )
+			{
+				_list.Add( item );
+				return;
+			}
+
+			if ( _count < GetAllInline )
+			{
+				_inline[_count++] = item;
+				return;
+			}
+
+			if ( _rented is null )
+			{
+				_rented = ArrayPool<T>.Shared.Rent( GetAllInline * 4 );
+				((ReadOnlySpan<T>)_inline).CopyTo( _rented );
+			}
+			else if ( _count == _rented.Length )
+			{
+				var larger = ArrayPool<T>.Shared.Rent( _count * 2 );
+				_rented.AsSpan().CopyTo( larger );
+				ArrayPool<T>.Shared.Return( _rented, true );
+				_rented = larger;
+			}
+
+			_rented[_count++] = item;
+		}
+
+		/// <summary>
+		/// The results as an exact-size array. Gives the rented array back, so call it once.
+		/// </summary>
+		internal T[] ToArray()
+		{
+			if ( _count == 0 ) return Array.Empty<T>();
+			if ( _rented is null ) return ((ReadOnlySpan<T>)_inline)[.._count].ToArray();
+
+			var results = _rented.AsSpan( 0, _count ).ToArray();
+			ArrayPool<T>.Shared.Return( _rented, true );
+			_rented = null;
+			return results;
+		}
+	}
+
+	/// <summary>
+	/// Find the same components as <see cref="GetAll{T}(FindMode)"/>, in the same order, without allocating a list.
+	/// They're found as you iterate, so don't add, remove or reparent components or GameObjects in the loop.
+	/// Use it with <c>foreach</c>: LINQ on it boxes the query and its enumerator, which costs more than <see cref="GetAll{T}(FindMode)"/>.
+	/// </summary>
+	internal ComponentQuery<T> Query<T>( FindMode find = FindMode.InSelf | FindMode.Enabled | FindMode.InDescendants ) => new( go, find );
+
+	/// <summary>
+	/// Append matching components to reusable engine-owned storage.
+	/// </summary>
+	internal void GetAll<T>( List<T> results, FindMode find )
+	{
+		if ( go.IsDestroyed ) return;
+
+		var collector = new GetAllResults<T>( results );
+		CollectAll( ref collector, find );
 	}
 
 	// This is an incredibly hot code path, even the slightest change should be verified with benchmarks.
-	private void CollectAll<T>( List<T> results, FindMode find )
+	private void CollectAll<T>( ref GetAllResults<T> results, FindMode find )
 	{
 		bool enabledOnly = find.Contains( FindMode.Enabled );
 		bool disabledOnly = find.Contains( FindMode.Disabled );
@@ -356,7 +455,7 @@ public class ComponentList
 				var child = go.Children[i];
 				if ( child.IsValid() )
 				{
-					child.Components.CollectAll( results, childFlags );
+					child.Components.CollectAll( ref results, childFlags );
 				}
 			}
 		}
@@ -378,9 +477,69 @@ public class ComponentList
 
 			if ( go.Parent is not null && go.Parent is PrefabScene or not Scene )
 			{
-				go.Parent.Components.CollectAll( results, parentFlags );
+				go.Parent.Components.CollectAll( ref results, parentFlags );
 			}
 		}
+	}
+
+	// First-match twin of CollectAll. Same traversal order, so Get<T> returns what
+	// GetAll<T>().FirstOrDefault() did, without building the list.
+	private bool TryFindFirst<T>( FindMode find, out T result )
+	{
+		result = default;
+
+		bool enabledOnly = find.Contains( FindMode.Enabled );
+		bool disabledOnly = find.Contains( FindMode.Disabled );
+
+		if ( enabledOnly == disabledOnly )
+		{
+			enabledOnly = false;
+			disabledOnly = false;
+		}
+
+		if ( enabledOnly && !go.Enabled ) return false;
+
+		if ( find.Contains( FindMode.InSelf ) && _internalList is not null )
+		{
+			for ( int i = 0; i < _list.Count; i++ )
+			{
+				var component = _list[i];
+				if ( component is null ) continue;
+				if ( enabledOnly && !component.Active ) continue;
+				if ( disabledOnly && component.Active ) continue;
+
+				if ( component is T c )
+				{
+					result = c;
+					return true;
+				}
+			}
+		}
+
+		if ( find.Contains( FindMode.InChildren ) || find.Contains( FindMode.InDescendants ) )
+		{
+			var childFlags = find | FindMode.InSelf;
+			childFlags &= ~(FindMode.InParent | FindMode.InAncestors);
+			if ( !find.Contains( FindMode.InDescendants ) ) childFlags &= ~FindMode.InChildren;
+
+			for ( int i = 0; i < go.Children.Count; i++ )
+			{
+				var child = go.Children[i];
+				if ( child.IsValid() && child.Components.TryFindFirst( childFlags, out result ) ) return true;
+			}
+		}
+
+		if ( find.Contains( FindMode.InParent ) || find.Contains( FindMode.InAncestors ) )
+		{
+			var parentFlags = find | FindMode.InSelf;
+			parentFlags &= ~(FindMode.InChildren | FindMode.InDescendants);
+			if ( !find.Contains( FindMode.InAncestors ) ) parentFlags &= ~FindMode.InParent;
+
+			if ( go.Parent is not null && go.Parent is PrefabScene or not Scene )
+				return go.Parent.Components.TryFindFirst( parentFlags, out result );
+		}
+
+		return false;
 	}
 
 	internal void Execute<T>( Action<T> action, FindMode find = FindMode.EnabledInSelfAndDescendants )
@@ -401,6 +560,7 @@ public class ComponentList
 	internal void ExecuteEnabledInSelfAndDescendants<T>( Action<T> action )
 	{
 		if ( !go.IsValid() || !go.Enabled ) return;
+		var profiling = Profiler.ScopesActive;
 
 		if ( _internalList is not null )
 		{
@@ -412,6 +572,7 @@ public class ComponentList
 
 				if ( component is T target && component.IsActive )
 				{
+					using var cpu = profiling ? ProfileCallbackScopes.ForType( component.GetType(), Sandbox.Scene.EventScopeName<T>.Value ).Start() : default;
 					action.Invoke( target );
 				}
 			}
@@ -430,8 +591,79 @@ public class ComponentList
 		}
 	}
 
+	// State-passing variant, to avoid closure/delegate allocations
+	internal void ExecuteEnabledInSelfAndDescendants<T, TState>( TState state, Action<T, TState> action )
+	{
+		if ( !go.IsValid() || !go.Enabled ) return;
+		var profiling = Profiler.ScopesActive;
+
+		if ( _internalList is not null )
+		{
+			// Check components on this GameObject
+			for ( int i = 0; i < _list.Count; i++ )
+			{
+				var component = _list[i];
+				if ( component is null ) continue;
+
+				if ( component is T target && component.Active )
+				{
+					using var cpu = profiling ? ProfileCallbackScopes.ForType( component.GetType(), Sandbox.Scene.EventScopeName<T>.Value ).Start() : default;
+					action.Invoke( target, state );
+				}
+			}
+		}
+
+		// Recurse to children
+		for ( int i = go.Children.Count - 1; i >= 0; i-- )
+		{
+			if ( i >= go.Children.Count )
+				continue;
+
+			var child = go.Children[i];
+			if ( !child.IsValid() ) continue;
+
+			child.Components.ExecuteEnabledInSelfAndDescendants( state, action );
+		}
+	}
+
+	internal delegate void RefAction<T, TState>( T target, ref TState state );
+
+	// Ref state variant, for listeners that modify the state (like OnEyeAngles)
+	internal void ExecuteEnabledInSelfAndDescendants<T, TState>( ref TState state, RefAction<T, TState> action )
+	{
+		if ( !go.IsValid() || !go.Enabled ) return;
+
+		if ( _internalList is not null )
+		{
+			// Check components on this GameObject
+			for ( int i = 0; i < _list.Count; i++ )
+			{
+				var component = _list[i];
+				if ( component is null ) continue;
+
+				if ( component is T target && component.Active )
+				{
+					action.Invoke( target, ref state );
+				}
+			}
+		}
+
+		// Recurse to children
+		for ( int i = go.Children.Count - 1; i >= 0; i-- )
+		{
+			if ( i >= go.Children.Count )
+				continue;
+
+			var child = go.Children[i];
+			if ( !child.IsValid() ) continue;
+
+			child.Components.ExecuteEnabledInSelfAndDescendants( ref state, action );
+		}
+	}
+
 	private void ExecuteGeneric<T>( Action<T> action, FindMode find = FindMode.EnabledInSelfAndDescendants )
 	{
+		var profiling = Profiler.ScopesActive;
 		bool enabledOnly = find.Contains( FindMode.Enabled );
 		bool disabledOnly = find.Contains( FindMode.Disabled );
 
@@ -458,6 +690,7 @@ public class ComponentList
 
 				if ( component is T target )
 				{
+					using var cpu = profiling ? ProfileCallbackScopes.ForType( component.GetType(), Sandbox.Scene.EventScopeName<T>.Value ).Start() : default;
 					action.Invoke( target );
 				}
 			}
@@ -529,6 +762,19 @@ public class ComponentList
 	/// Amount of components - including disabled
 	/// </summary>
 	public int Count => _internalList is null ? 0 : _internalList.Count;
+
+	/// <summary>
+	/// Raw indexed access, including disabled components and nulls. Avoids the boxed enumerator you get from GetAll().
+	/// </summary>
+	/// <summary>
+	/// The component at this index, or null if the game system there isn't a <see cref="Component"/>.
+	/// </summary>
+	internal Component this[int index] => _internalList[index] as Component;
+
+	/// <summary>
+	/// BlowoutTeamSoft: the game system at this index - a <see cref="Component"/> or any other <see cref="IBlowoutGameSystem"/>.
+	/// </summary>
+	internal IBlowoutGameSystem GameSystemAt( int index ) => _internalList[index];
 
 	public void ForEach<T>( string name, bool includeDisabled, Action<T> action )
 	{
@@ -772,7 +1018,7 @@ public interface IComponentLister
 	[Pure, Title( "Get {T|Component}" )]
 	public T Get<[HasImplementation( typeof( Component ) )] T>( FindMode search = FindMode.EnabledInSelf )
 	{
-		return Components.GetAll<T>( search ).FirstOrDefault();
+		return Components.Get<T>( search );
 	}
 
 	[Pure, Title( "Try Get {T|Component}" )]

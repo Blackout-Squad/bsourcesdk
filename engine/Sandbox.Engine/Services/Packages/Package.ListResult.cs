@@ -1,12 +1,11 @@
-﻿using Sandbox.Services;
-
-namespace Sandbox;
+﻿namespace Sandbox;
 
 public partial class Package
 {
 	/// <summary>
 	/// Represents the actual response from the api
 	/// </summary>
+	[Obsolete( "Grouped discovery lists have been retired. Use Package.FindAsync for package search." )]
 	public class ListResult
 	{
 		/// <summary>
@@ -15,16 +14,33 @@ public partial class Package
 		public string Title { get; set; }
 
 		/// <summary>
+		/// Unique to this fetch. Impressions and launches from this list carry it, so they can be traced
+		/// back to exactly what the player was shown.
+		/// </summary>
+		public Guid RequestId { get; set; }
+
+		/// <summary>
 		/// The groups of packages
 		/// </summary>
 		public Grouping[] Groupings { get; set; }
 
+		[Obsolete( "Grouped discovery lists have been retired. Use Package.FindAsync for package search." )]
 		public class Grouping
 		{
+			/// <summary>
+			/// Stable id of this shelf on the backend
+			/// </summary>
+			public Guid Id { get; set; }
+
 			/// <summary>
 			/// The title of this group
 			/// </summary>
 			public string Title { get; set; }
+
+			/// <summary>
+			/// The description of this group
+			/// </summary>
+			public string Description { get; set; }
 
 			/// <summary>
 			/// The icon of this group
@@ -45,23 +61,6 @@ public partial class Package
 			/// The packages in this group
 			/// </summary>
 			public Package[] Packages { get; set; }
-		}
-
-
-		internal static ListResult From( PackageGroups groups )
-		{
-			var result = new ListResult();
-			result.Title = result.Title;
-			result.Groupings = groups.Groupings?.Select( x => new Grouping
-			{
-				Title = x.Title,
-				Icon = x.Icon,
-				Style = x.Style,
-				QueryString = x.QueryString,
-				Packages = x.Packages.Select( y => RemotePackage.FromDto( y ) ).ToArray()
-			} ).ToArray();
-
-			return result;
 		}
 	}
 

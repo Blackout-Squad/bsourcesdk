@@ -81,9 +81,15 @@ public partial class SoundEvent : GameResource
 	public bool AirAbsorption { get; set; } = true;
 
 	/// <summary>
-	/// Allow this sound to be transmitted through geometry
+	/// Shift this sound's pitch as it and the listener move toward or away from each other
 	/// </summary>
 	[HideIf( nameof( UI ), true )]
+	public bool Doppler { get; set; } = true;
+
+	/// <summary>
+	/// Legacy transmission toggle. Transmission is now derived from occlusion and material response.
+	/// </summary>
+	[JsonInclude, Hide, Obsolete( "Transmission is derived from occlusion and material response." )]
 	public bool Transmission { get; set; } = true;
 
 	/// <summary>
@@ -99,16 +105,28 @@ public partial class SoundEvent : GameResource
 	public bool DistanceAttenuation { get; set; } = true;
 
 	/// <summary>
-	/// How many units the sound can be heard from.
+	/// How many units the sound can be heard from. Past this it isn't considered at all.
 	/// </summary>
-	[ToggleGroup( "DistanceAttenuation" ), DefaultValue( 15_000f ), Description( "How many units the sound can be heard from." ), HideIf( nameof( UI ), true ), AudioDistanceFloat]
+	[ToggleGroup( "DistanceAttenuation" ), DefaultValue( 15_000f ), Description( "How many units the sound can be heard from. Past this it isn't considered at all." ), HideIf( nameof( UI ), true ), AudioDistanceFloat]
 	public float Distance { get; set; } = 15_000f;
 
 	/// <summary>
-	/// The falloff curve for the sound.
+	/// How the volume falls off with distance.
 	/// </summary>
-	[ToggleGroup( "DistanceAttenuation" ), Description( "The falloff curve for the sound." ), HideIf( nameof( UI ), true )]
-	public Curve Falloff { get; set; } = new Curve( new( 0, 1, 0, -1.8f ), new( 0.05f, 0.22f, 3.5f, -3.5f ), new( 0.2f, 0.04f, 0.16f, -0.16f ), new( 1, 0 ) );
+	[ToggleGroup( "DistanceAttenuation" ), Description( "Physical: full volume within the min distance, halving every time the distance doubles. Curve: the falloff curve." ), HideIf( nameof( UI ), true )]
+	public SoundFalloffMode FalloffMode { get; set; } = SoundFalloffMode.Physical;
+
+	/// <summary>
+	/// Radius around the source at full volume, roughly the size of the source. Bigger carries further. 0 picks one from the distance.
+	/// </summary>
+	[ToggleGroup( "DistanceAttenuation" ), DefaultValue( 0f ), Description( "Radius around the source at full volume, roughly the size of the source. Bigger carries further. 0 picks one from the distance." ), ShowIf( nameof( FalloffMode ), SoundFalloffMode.Physical ), HideIf( nameof( UI ), true ), AudioDistanceFloat]
+	public float MinDistance { get; set; }
+
+	/// <summary>
+	/// The falloff curve for the sound, from the source (0) to the distance (1).
+	/// </summary>
+	[ToggleGroup( "DistanceAttenuation" ), Description( "The falloff curve for the sound, from the source (0) to the distance (1)." ), ShowIf( nameof( FalloffMode ), SoundFalloffMode.Curve ), HideIf( nameof( UI ), true )]
+	public Curve Falloff { get; set; } = Audio.SoundFalloff.ClassicCurve;
 
 	/// <summary>
 	/// Default mixer to play this sound with if one isn't provided on play.
@@ -128,6 +146,7 @@ public partial class SoundEvent : GameResource
 		Forward = 1,
 		Backward = 2,
 		Random = 3,
+		[Hide, Obsolete( "Random never repeats a sound back to back now. Use Random." )]
 		RandomExclusive = 4,
 		//RandomWeighted = 5 // enable when we expose input_index
 	};
@@ -174,20 +193,9 @@ public partial class SoundEvent : GameResource
 			index--;
 			index = index < 0 ? maxIndex : index;
 		}
-		else if ( selectionMode == SoundSelectionMode.Random )
+		else // Random, and the obsolete RandomExclusive
 		{
-			index = Random.Shared.Int( 0, maxIndex );
-			InputIndex = index;
-		}
-		else if ( selectionMode == SoundSelectionMode.RandomExclusive )
-		{
-			index = Random.Shared.Int( 0, maxIndex );
-			if ( index == InputIndex )
-			{
-				index++;
-				index = index > maxIndex ? 0 : index;
-			}
-
+			index = NextShuffledIndex( count );
 			InputIndex = index;
 		}
 
@@ -195,6 +203,27 @@ public partial class SoundEvent : GameResource
 		InputIndex = index;
 
 		return sound;
+	}
+
+	int[] _shuffleBag;
+	int _shuffleBagPosition;
+
+	/// <summary>
+	/// Shuffle bag: every sound plays once before any repeats, and a new cycle never starts with the last sound played.
+	/// </summary>
+	int NextShuffledIndex( int count )
+	{
+		if ( _shuffleBag is null || _shuffleBag.Length != count || _shuffleBagPosition >= count )
+		{
+			_shuffleBag = Enumerable.Range( 0, count ).ToArray();
+			Random.Shared.Shuffle( _shuffleBag );
+			_shuffleBagPosition = 0;
+
+			if ( _shuffleBag[0] == InputIndex )
+				(_shuffleBag[0], _shuffleBag[count - 1]) = (_shuffleBag[count - 1], _shuffleBag[0]);
+		}
+
+		return _shuffleBag[_shuffleBagPosition++];
 	}
 
 	protected override Bitmap CreateAssetTypeIcon( int width, int height )

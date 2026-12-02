@@ -37,26 +37,6 @@ sealed class VoiceFrameSnapshot
 		AllParams.Clear();
 		WritebacksReady = 0;
 	}
-
-	/// <summary>
-	/// Nulls sampler/source refs before returning a snapshot to the pool, preventing
-	/// use-after-free if the mix thread re-picks it before a fresh one is published.
-	/// Preserves Output*/Handle fields so ApplyWritebacks can still read them via _completedSnapshot.
-	/// </summary>
-	public void ResetForPool()
-	{
-		var voices = System.Runtime.InteropServices.CollectionsMarshal.AsSpan( Voices );
-		for ( var i = 0; i < voices.Length; i++ )
-		{
-			voices[i].Sampler = null;
-			voices[i].SourceCount = 0;
-			voices[i].Reverb = null;
-		}
-
-		AllModels.Clear();
-		AllBinaurals.Clear();
-		AllParams.Clear();
-	}
 }
 
 /// <summary>
@@ -92,7 +72,7 @@ internal struct VoiceState
 	public bool HasLipSync;
 	public SoundHandle.LipSyncAccessor LipSync;
 	public SoundHandle Handle;
-	public NativeReverbEffect Reverb;
+	public bool HasReverb;
 	public ReverbSnapshot ReverbRoom;
 
 	public float OutputAmplitude;
@@ -112,6 +92,8 @@ internal struct DirectSoundParams
 	public Vector3 Position;
 	public float Distance;
 	public Curve Falloff;
+	public SoundFalloffMode FalloffMode;
+	public float MinDistance;
 	public FrequencyBands TransmissionBands;
 	public bool DistanceAttenuation;
 	public bool OcclusionEnabled;

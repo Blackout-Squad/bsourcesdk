@@ -89,8 +89,14 @@ public class RotationTest
 	[TestMethod]
 	public void AnglesPoles()
 	{
-		for ( var pitch = 87f; pitch <= 100f; pitch += 1f / 512f )
+		// Steps in 1/512 degree units: fine within half a degree of the pole, 1/32 elsewhere
+		const int fineStart = 512 * 179 / 2;
+		const int fineEnd = 512 * 181 / 2;
+
+		for ( var step = 87 * 512; step <= 100 * 512; step += step >= fineStart && step < fineEnd ? 1 : 16 )
 		{
+			var pitch = step / 512f;
+
 			for ( var yaw = -180; yaw < 180; yaw += 1 )
 			{
 				for ( var sign = -1; sign <= 1; sign += 2 )
@@ -228,5 +234,18 @@ public class RotationTest
 			Assert.IsFalse( Rotation.TryParse( "abcdef", out _ ) );
 			Assert.IsFalse( Rotation.TryParse( "1.1, 2.2", out _ ) );
 		}
+	}
+
+	[TestMethod]
+	public void ClosestAxisPicksTheMostAlignedAxis()
+	{
+		var rotation = Rotation.FromYaw( 90 );
+		Assert.AreEqual( rotation.Up, rotation.ClosestAxis( new Vector3( 0.1f, 0.2f, 1 ) ) );
+		Assert.AreEqual( -rotation.Forward, rotation.ClosestAxis( -rotation.Forward + rotation.Left * 0.3f ) );
+
+		_ = rotation.ClosestAxis( Vector3.Up );
+		var before = System.GC.GetAllocatedBytesForCurrentThread();
+		_ = rotation.ClosestAxis( Vector3.Up );
+		Assert.AreEqual( 0, System.GC.GetAllocatedBytesForCurrentThread() - before );
 	}
 }

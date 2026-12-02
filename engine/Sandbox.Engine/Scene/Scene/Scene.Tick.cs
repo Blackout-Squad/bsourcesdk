@@ -57,18 +57,22 @@ public partial class Scene : GameObject
 
 	public void EditorTick( float timeNow, float timeDelta )
 	{
+		using var cpu = CpuEditorTick.Start();
 		// Only tick here if we're an editor scene
 		// The game will tick a game scene!
-		if ( !IsEditor || !IsValid )
+		if ( !IsEditor || !IsValid || IsSuspended )
 			return;
 
 		TimeNow = timeNow;
 		TimeDelta = timeDelta;
 
-		using var timeScope = Time.Scope( TimeNow, TimeDelta );
-		using var gizmoScope = gizmoInstance.Push();
+		using var timeScope = Time.PushScope( TimeNow, TimeDelta );
+		using var gizmoScope = gizmoInstance.PushScope();
 
 		SharedTick();
+
+		if ( !IsValid )
+			return;
 
 		using ( PerformanceStats.Timings.NavMesh.Scope() )
 		{
@@ -87,6 +91,7 @@ public partial class Scene : GameObject
 	/// </summary>
 	internal void RunPendingStarts()
 	{
+		using var cpu = CpuPendingStarts.Start();
 		foreach ( var c in pendingStartComponents.EnumerateLocked() )
 		{
 			if ( !c.IsValid() )
@@ -100,12 +105,47 @@ public partial class Scene : GameObject
 	{
 		RunPendingStarts();
 
-		Signal( GameObjectSystem.Stage.Interpolation );
+		using ( CpuSignalInterpolation.Start() ) Signal( GameObjectSystem.Stage.Interpolation );
 
-		foreach ( var c in updateComponents.EnumerateLocked( true ) ) c.InternalUpdate();
+		if ( Profiler.ScopesActive ) TickComponentsProfiled( updateComponents, TickPhase.Update );
+		else foreach ( var c in updateComponents.EnumerateLocked( true ) ) c.InternalUpdate();
+	}
+
+	List<CameraComponent> _cameraViewScratch = new();
+	List<ICameraModifier> _cameraModifierScratch = new();
+
+	/// <summary>
+	/// Composes every enabled camera's view - the one point in the frame where the camera moves.
+	/// Runs after Update and bone merging, before PreRender.
+	/// </summary>
+	void UpdateCameraViews()
+	{
+		using var cpu = CpuCameraViews.Start();
+		// Snapshot - a modifier could add or remove cameras while we iterate.
+		_cameraViewScratch.Clear();
+		_cameraViewScratch.AddRange( Cameras );
+
+		// One sorted modifier set serves every camera this tick.
+		var modifiers = IsEditor ? null : CameraComponent.GatherModifiers( this, _cameraModifierScratch );
+
+		foreach ( var camera in _cameraViewScratch )
+		{
+			if ( !camera.IsValid() || !camera.Active )
+				continue;
+
+			camera.ComposeView( modifiers );
+		}
+
+		_cameraModifierScratch.Clear();
 	}
 
 	List<IRenderThread> renderThreadEventTargets = new();
+
+	/// <summary>
+	/// Screen panels in draw order, captured in PreRender(). Sorted here so the render
+	/// thread neither walks the object index nor sorts every frame.
+	/// </summary>
+	internal List<ScreenPanel> renderScreenPanels = new();
 
 	internal void PreRender()
 	{
@@ -114,14 +154,53 @@ public partial class Scene : GameObject
 		renderThreadEventTargets.Clear();
 		GetAll( renderThreadEventTargets );
 
-		foreach ( var c in preRenderComponents.EnumerateLocked() ) c.OnPreRenderInternal();
+		renderScreenPanels.Clear();
+		GetAll( renderScreenPanels );
+		SortScreenPanels( renderScreenPanels );
+
+		if ( Profiler.ScopesActive ) TickComponentsProfiled( preRenderComponents, TickPhase.PreRender );
+		else foreach ( var c in preRenderComponents.EnumerateLocked() ) c.OnPreRenderInternal();
 	}
 
-	static Superluminal _updateTimer = new Superluminal( "Scene.Update", Color.Cyan );
-	static Superluminal _preRenderTimer = new Superluminal( "Scene.PreRender", Color.Cyan );
-	static Superluminal _signalUpdateBones = new Superluminal( "Signal.UpdateBones", Color.Cyan );
-	static Superluminal _signalStarthUpdate = new Superluminal( "Signal.StartUpdate", Color.Cyan );
-	static Superluminal _signalFinishUpdate = new Superluminal( "Signal.FinishUpdate", Color.Cyan );
+	/// <summary>
+	/// Sort by ZIndex, keeping scene order for equal ZIndex so overlapping panels draw
+	/// in a predictable order. List.Sort isn't stable; a stable insertion sort is fine
+	/// for the handful of panels a scene has and doesn't allocate.
+	/// </summary>
+	static void SortScreenPanels( List<ScreenPanel> panels )
+	{
+		for ( int i = 1; i < panels.Count; i++ )
+		{
+			var panel = panels[i];
+			int j = i - 1;
+
+			while ( j >= 0 && panels[j].ZIndex > panel.ZIndex )
+			{
+				panels[j + 1] = panels[j];
+				j--;
+			}
+
+			panels[j + 1] = panel;
+		}
+	}
+
+	static readonly ProfileScope CpuEditorTick = new( "Scene.EditorTick" );
+	static readonly ProfileScope CpuGameTick = new( "Scene.GameTick" );
+	static readonly ProfileScope CpuFixedUpdate = new( "Scene.FixedUpdate" );
+	static readonly ProfileScope CpuProcessDeletes = new( "Scene.ProcessDeletes" );
+	static readonly ProfileScope CpuPendingStarts = new( "Scene.PendingStarts" );
+	static readonly ProfileScope CpuCameraViews = new( "Scene.CameraViews" );
+	static readonly ProfileScope CpuStageStart = new( "Scene.StageStart" );
+	static readonly ProfileScope CpuStageEnd = new( "Scene.StageEnd" );
+	static readonly ProfileScope CpuSignalInterpolation = new( "Scene.Signal.Interpolation" );
+	static readonly ProfileScope CpuSignalStartUpdate = new( "Scene.Signal.StartUpdate" );
+	static readonly ProfileScope CpuSignalUpdateBones = new( "Scene.Signal.UpdateBones" );
+	static readonly ProfileScope CpuSignalFinishUpdate = new( "Scene.Signal.FinishUpdate" );
+	static readonly ProfileScope CpuSignalStartFixedUpdate = new( "Scene.Signal.StartFixedUpdate" );
+	static readonly ProfileScope CpuSignalPhysicsStep = new( "Scene.Signal.PhysicsStep" );
+	static readonly ProfileScope CpuSignalFinishFixedUpdate = new( "Scene.Signal.FinishFixedUpdate" );
+
+	Action _internalFixedUpdate;
 
 	private void FixedUpdate()
 	{
@@ -134,18 +213,19 @@ public partial class Scene : GameObject
 			fixedUpdate.Frequency = ProjectSettings.Physics.FixedUpdateFrequency;
 
 			IsFixedUpdate = true;
-			fixedUpdate.Run( InternalFixedUpdate, Time.NowDouble, ProjectSettings.Physics.MaxFixedUpdates );
+			fixedUpdate.Run( _internalFixedUpdate ??= InternalFixedUpdate, Time.NowDouble, ProjectSettings.Physics.MaxFixedUpdates );
 			IsFixedUpdate = false;
 		}
 	}
 
 	/// <summary>
 	/// This is called in EditorTick and GameTick. It's only called in EditorTick if we're actually
-	/// an editor scene. 
+	/// an editor scene.
 	/// </summary>
 	void SharedTick()
 	{
-		Scene.RunEvent<ISceneStage>( x => x.Start() );
+		DispatchLogEvents();
+		using ( CpuStageStart.Start() ) Scene.RunEvent<ISceneStage>( x => x.Start() );
 
 		if ( !IsEditor )
 		{
@@ -160,29 +240,33 @@ public partial class Scene : GameObject
 			FixedUpdate();
 		}
 
+		if ( !IsValid )
+			return;
+
 		{
 			ProcessDeletes();
 
-			using ( _signalStarthUpdate.Start() )
+			using ( CpuSignalStartUpdate.Start() )
 			{
 				Signal( GameObjectSystem.Stage.StartUpdate );
 			}
 
-			using ( _updateTimer.Start() )
 			using ( PerformanceStats.Timings.Update.Scope() )
 			{
 				PreTickReset();
 				InternalUpdate();
 			}
 
-			using ( _signalUpdateBones.Start() )
+			using ( CpuSignalUpdateBones.Start() )
 			{
 				Signal( GameObjectSystem.Stage.UpdateBones );
 			}
 
+			// The cameras' views become final here - PreRender and rendering read a settled camera.
+			UpdateCameraViews();
+
 			if ( !Application.IsHeadless )
 			{
-				using ( _preRenderTimer.Start() )
 				using ( PerformanceStats.Timings.Render.Scope() )
 				{
 					PreRender();
@@ -191,13 +275,21 @@ public partial class Scene : GameObject
 
 			ProcessDeletes();
 
-			using ( _signalFinishUpdate.Start() )
+			using ( CpuSignalFinishUpdate.Start() )
 			{
 				Signal( GameObjectSystem.Stage.FinishUpdate );
 			}
 		}
 
-		Scene.RunEvent<ISceneStage>( x => x.End() );
+		if ( !IsEditor )
+		{
+			using ( PerformanceStats.Timings.Network.Scope() )
+			{
+				SceneNetworkSnapshots();
+			}
+		}
+
+		using ( CpuStageEnd.Start() ) Scene.RunEvent<ISceneStage>( x => x.End() );
 
 		if ( !IsEditor )
 		{
@@ -241,6 +333,9 @@ public partial class Scene : GameObject
 
 	public void GameTick( double timeDelta = 0.1 )
 	{
+		using var cpu = CpuGameTick.Start();
+		if ( !IsValid || IsSuspended ) return;
+
 		UpdateTime( timeDelta );
 
 		if ( Camera is not null )
@@ -250,15 +345,16 @@ public partial class Scene : GameObject
 			UpdateDefaultListener();
 		}
 
-		using var timeScope = Time.Scope( TimeNow, TimeDelta );
-		using var gizmoScope = gizmoInstance?.Push();
+		using var timeScope = Time.PushScope( TimeNow, TimeDelta );
+		using var gizmoScope = gizmoInstance?.PushScope();
 
 		using ( PerformanceStats.Timings.Async.Scope() )
 		{
 			SyncContext.FrameStage.Update.Trigger();
 		}
 
-		if ( IsLoading )
+		// A frame continuation can close a ScenePanel and destroy the scene we're ticking.
+		if ( !IsValid || IsLoading )
 			return;
 
 		if ( Game.IsPaused )
@@ -278,17 +374,18 @@ public partial class Scene : GameObject
 
 	Input.Context FixedUpdateInputContext { get; set; } = Input.Context.Create( "Scene.FixedUpdate" );
 
-	static Superluminal _fixedUpdateTimer = new Superluminal( "Scene.FixedUpdate", Color.Cyan );
-	static Superluminal _processDeletesTimer = new Superluminal( "ProcessDeletes", Color.Orange );
-
 	internal void InternalFixedUpdate()
 	{
+		if ( !IsValid )
+			return;
+
+		using var cpu = CpuFixedUpdate.Start();
 		FixedUpdateInputContext.Flip();
 		using var _ = FixedUpdateInputContext.Push();
 
-		using ( _fixedUpdateTimer.Start() )
+		try
 		{
-			Signal( GameObjectSystem.Stage.StartFixedUpdate );
+			using ( CpuSignalStartFixedUpdate.Start() ) Signal( GameObjectSystem.Stage.StartFixedUpdate );
 
 			// All components that have not had OnStart() called yet
 			// ?: Is there a chance this gets called before Update()? Should this even be here
@@ -297,16 +394,24 @@ public partial class Scene : GameObject
 
 			using ( PerformanceStats.Timings.Update.Scope() )
 			{
-				foreach ( var c in fixedUpdateComponents.EnumerateLocked() )
+				if ( Profiler.ScopesActive )
+					TickComponentsProfiled( fixedUpdateComponents, TickPhase.FixedUpdate );
+				else
 				{
-					if ( !c.IsValid() )
-						continue;
+					foreach ( var c in fixedUpdateComponents.EnumerateLocked() )
+					{
+						if ( !c.IsValid() )
+							continue;
 
-					c.InternalFixedUpdate();
+						c.InternalFixedUpdate();
+					}
 				}
 			}
 
-			Signal( GameObjectSystem.Stage.PhysicsStep );
+			using ( CpuSignalPhysicsStep.Start() ) Signal( GameObjectSystem.Stage.PhysicsStep );
+
+			if ( !IsValid )
+				return;
 
 			if ( !IsEditor )
 			{
@@ -316,7 +421,7 @@ public partial class Scene : GameObject
 				}
 			}
 
-			using ( _processDeletesTimer.Start() )
+			using ( CpuProcessDeletes.Start() )
 			{
 				ProcessDeletes();
 			}
@@ -326,9 +431,11 @@ public partial class Scene : GameObject
 				SyncContext.FrameStage.FixedUpdate.Trigger();
 			}
 
-			Signal( GameObjectSystem.Stage.FinishFixedUpdate );
+			using ( CpuSignalFinishFixedUpdate.Start() ) Signal( GameObjectSystem.Stage.FinishFixedUpdate );
 		}
-
-		Connection.ClearFixedUpdateContextInput();
+		finally
+		{
+			Connection.ClearFixedUpdateContextInput();
+		}
 	}
 }

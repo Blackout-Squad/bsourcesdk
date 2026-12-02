@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using static Sandbox.Component;
 
 namespace Sandbox;
@@ -83,6 +84,14 @@ public partial class ModelRenderer : Renderer, ExecuteInEditor, ITintable, IMate
 		}
 	}
 
+	internal static bool IsRoundedBodyGroupMask( JsonNode node )
+	{
+		// Old JSON writers rounded the maximum mask when they stored it as a double.
+		return node is JsonValue mask
+			&& ((mask.TryGetValue<decimal>( out var number ) && number == 18446744073709552000m)
+				|| (mask.TryGetValue<string>( out var text ) && text == "18446744073709552000"));
+	}
+
 	public bool HasBodyGroups => Model?.Parts.All.Sum( x => x.Choices.Count ) > 1;
 
 	[Property, Model.MaterialGroup, ShowIf( nameof( HasMaterialGroups ), true )]
@@ -117,9 +126,9 @@ public partial class ModelRenderer : Renderer, ExecuteInEditor, ITintable, IMate
 	private int? _lodOverride;
 
 	/// <summary>
-	/// Force a level of detail.
+	/// Force a level of detail. Unset uses automatic LOD.
 	/// </summary>
-	[Property, Hide]
+	[Property, Title( "LOD Override" )]
 	public int? LodOverride
 	{
 		get => _lodOverride;
@@ -240,14 +249,18 @@ public partial class ModelRenderer : Renderer, ExecuteInEditor, ITintable, IMate
 
 		var model = Model ?? Model.Load( "models/dev/box.vmdl" );
 
+		// Lightmapped, it draws a copy of its geometry: one LOD of the body and material group it has
+		var lightmapped = LightmapModel();
+
 		_sceneObject.ColorTint = Tint;
-		_sceneObject.Model = model;
-		_sceneObject.MeshGroupMask = BodyGroups;
+		_sceneObject.Model = lightmapped ?? model;
+		_sceneObject.MeshGroupMask = lightmapped is null ? BodyGroups : ulong.MaxValue;
 		_sceneObject.Flags.CastShadows = RenderType == ShadowRenderType.On || RenderType == ShadowRenderType.ShadowsOnly;
+		_sceneObject.Flags.IsStatic = GameObject.IsStatic && !_hasActiveDeformations;
 		_sceneObject.RenderingEnabled = model.HasRenderMeshes();
 
 		if ( _lodOverride.HasValue )
-			_sceneObject.LodOverride = _lodOverride.Value;
+			_sceneObject.LodOverride = lightmapped is null ? _lodOverride.Value : -1;
 
 		RenderOptions.Apply( _sceneObject );
 
@@ -257,13 +270,14 @@ public partial class ModelRenderer : Renderer, ExecuteInEditor, ITintable, IMate
 		if ( HasMaterialGroups )
 		{
 			_sceneObject.SetMaterialOverride( null );
-			_sceneObject.SetMaterialGroup( MaterialGroup );
+			if ( lightmapped is null ) _sceneObject.SetMaterialGroup( MaterialGroup );
 		}
 		else
 		{
 			_sceneObject.SetMaterialOverride( MaterialOverride );
 		}
 
+		_sceneObject.SetLightmap( lightmapped is null ? null : Lightmap.VisibleTextures );
 	}
 
 	protected override void OnEnabled()
@@ -273,7 +287,7 @@ public partial class ModelRenderer : Renderer, ExecuteInEditor, ITintable, IMate
 
 		var model = Model ?? Model.Load( "models/dev/box.vmdl" );
 
-		_sceneObject = new SceneObject( Scene.SceneWorld, model, WorldTransform );
+		_sceneObject = CreateSceneObject( model );
 		OnSceneObjectCreated( _sceneObject );
 
 		Transform.OnTransformChanged += OnTransformChanged;
@@ -305,9 +319,12 @@ public partial class ModelRenderer : Renderer, ExecuteInEditor, ITintable, IMate
 		{
 			Transform.OnTransformChanged -= OnTransformChanged;
 
+			// The backup would keep pointing at lightmap constants that go with the object
+			_sceneObject?.SetLightmap();
 			BackupRenderAttributes( _sceneObject?.Attributes );
 			_sceneObject?.Delete();
 			_sceneObject = null;
+			ResetDeformations();
 		}
 
 		base.OnDisabledInternal();
@@ -384,6 +401,9 @@ public partial class ModelRenderer : Renderer, ExecuteInEditor, ITintable, IMate
 			Tint = mr.Tint;
 			BodyGroups = mr.BodyGroups;
 			MaterialGroup = mr.MaterialGroup;
+
+			taggedMaterialOverrides = mr.taggedMaterialOverrides is not null ? new( mr.taggedMaterialOverrides ) : null;
+			ApplyMaterialOverrides();
 		}
 	}
 

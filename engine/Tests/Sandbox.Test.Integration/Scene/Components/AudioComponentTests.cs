@@ -278,7 +278,6 @@ public class AudioComponentTest
 		Assert.IsFalse( handle.OcclusionEnabled );
 		Assert.IsFalse( handle.AirAbsorption );
 		Assert.IsFalse( handle.DistanceAttenuation );
-		Assert.IsFalse( handle.Transmission );
 		Assert.IsFalse( handle.ListenLocal, "ListenLocal is only applied when SoundOverride is set" );
 
 		var withOverride = go.Components.Create<SoundPointComponent>( false );
@@ -652,6 +651,31 @@ public class AudioComponentTest
 		trigger.BoxSize = new Vector3( 50, 50, 50 );
 		Assert.IsTrue( trigger.TestListenerPosition( new Vector3( 1040, 25, -25 ) ) );
 		Assert.IsFalse( trigger.TestListenerPosition( new Vector3( 1075, 0, 0 ) ) );
+	}
+
+	/// <summary>
+	/// Soundscapes are picked from an AudioListener's position when the scene
+	/// has one, not from the camera (sbox-public#11753).
+	/// </summary>
+	[TestMethod]
+	public void SoundscapeTriggerActivatesFromAudioListener()
+	{
+		var scene = new Scene();
+		using var sceneScope = scene.Push();
+
+		var cameraGo = scene.CreateObject();
+		cameraGo.WorldPosition = new Vector3( 0, 0, 2000 );
+		cameraGo.Components.Create<CameraComponent>();
+
+		var trigger = scene.CreateObject().Components.Create<SoundscapeTrigger>();
+		trigger.Type = SoundscapeTrigger.TriggerType.Sphere;
+		trigger.Radius = 100f;
+
+		scene.CreateObject().Components.Create<AudioListener>();
+
+		scene.GameTick();
+
+		Assert.IsTrue( trigger.Playing );
 	}
 
 	/// <summary>

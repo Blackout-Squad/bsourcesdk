@@ -71,13 +71,6 @@ public static class ShaderCompile
 
 	static ShaderCompile()
 	{
-		if ( NativeEngine.EngineGlobal.AppIsDedicatedServer() )
-			return;
-
-		// Not outside of editor, we dont even resourcecompiler there
-		if ( !Application.IsEditor )
-			return;
-
 		string dllName = "vfx_vulkan.dll";
 
 		if ( !native.IsNull )
@@ -95,29 +88,162 @@ public static class ShaderCompile
 		native.Init( createinterface );
 	}
 
+	sealed class IncludeCacheScope : IDisposable
+	{
+		readonly bool _batch;
+		bool _disposed;
+
+		public IncludeCacheScope( bool batch )
+		{
+			_batch = batch;
+			ShaderTools.BeginIncludeCache( batch );
+			native.BeginIncludeCache( batch );
+		}
+
+		public void Dispose()
+		{
+			if ( _disposed ) return;
+			_disposed = true;
+			native.EndIncludeCache( _batch );
+			ShaderTools.EndIncludeCache( _batch );
+		}
+	}
+
+	/// <summary>
+	/// Shares a thread-safe shader include cache (both found and missing paths) across native shader parsing
+	/// and DXC compilation for the lifetime of the returned scope. Non-batch scopes refresh the cache on entry
+	/// so overlapping editor compiles after a save never read stale includes; batch scopes keep entries alive
+	/// across all shaders in the batch and clear when the outermost scope ends.
+	/// </summary>
+	internal static IDisposable BeginIncludeCache( bool batch = false ) => new IncludeCacheScope( batch );
+
 	/// <summary>
 	/// Compile a shader from a filename ("/folder/file.shader")
 	/// </summary>
 	internal static async Task<Results> Compile( string absoluteFilePath, string relativeFilePath, ShaderCompileOptions compileOptions, CancellationToken token )
 	{
+		using var includeCache = BeginIncludeCache();
+
 		var shader = new ShaderSource();
 		shader.AbsolutePath = absoluteFilePath;
 		shader.RelativePath = relativeFilePath;
 
 		shader.Read();
 
-		if ( !compileOptions.ForceRecompile && !shader.IsOutOfDate )
+		bool dumping = !string.IsNullOrEmpty( compileOptions.SpirvDumpPath );
+
+		if ( !compileOptions.ForceRecompile && !dumping && !shader.IsOutOfDate )
 			return new Results { Success = true, Skipped = true };
 
 		var results = await CompileShader( shader, compileOptions, token );
-		if ( results.CompiledShader is null || results.Success == false )
+		if ( !results.Success )
 			return results;
 
 		token.ThrowIfCancellationRequested();
 
+		// The dump is the output; leave the checked in .shader_c alone
+		if ( dumping )
+			return results;
+
 		await System.IO.File.WriteAllBytesAsync( shader.AbsolutePath + "_c", results.CompiledShader );
 
 		return results;
+	}
+
+	/// <summary>
+	/// Recompile a shader from an already-compiled <c>.shader_c</c>, using the per-program HLSL source embedded
+	/// in it. Published packages ship only <c>.shader_c</c> (no <c>.shader</c> source), but addon shaders embed
+	/// their masked + include-expanded source - so we can bring an outdated shader up to the current VCS version
+	/// without the original source file. Returns <see cref="Results.Success"/> false (no <see cref="Results.CompiledShader"/>)
+	/// if the shader has no embedded source or fails to load. The result's bytes are written by the caller.
+	/// </summary>
+	/// <summary>
+	/// How many combos <see cref="RecompileFromCompiled"/> compiles for this file, 0 if it can't recompile it
+	/// </summary>
+	internal static int CountRecompileCombos( string compiledFilePath )
+	{
+		var embedded = ShaderSource.ReadEmbeddedSource( compiledFilePath );
+		if ( embedded is null || embedded.Count == 0 )
+			return 0;
+
+		var vfx = new Shader();
+		if ( !vfx.LoadCompiledForRecompile( compiledFilePath ) )
+			return 0;
+
+		var count = 0;
+
+		foreach ( var name in embedded.Keys )
+		{
+			if ( Enum.TryParse<ShaderProgramType>( name, out var programType ) )
+				count += vfx.GetProgram( programType ).EnumerateCombos( programType ).Count();
+		}
+
+		return count;
+	}
+
+	internal static async Task<Results> RecompileFromCompiled( string compiledFilePath, ShaderCompileOptions compileOptions, CancellationToken token )
+	{
+		using var includeCache = BeginIncludeCache();
+
+		var result = new Results();
+
+		var embedded = ShaderSource.ReadEmbeddedSource( compiledFilePath );
+		if ( embedded is null || embedded.Count == 0 )
+		{
+			// Core shaders don't embed source (and aren't published) - nothing we can do with just the .shader_c.
+			Log.Warning( $"No embedded source in {compiledFilePath} - can't recompile" );
+			return result;
+		}
+
+		var vfx = new Shader();
+		if ( !vfx.LoadCompiledForRecompile( compiledFilePath ) )
+		{
+			Log.Warning( $"Failed to load compiled shader for recompile ({compiledFilePath})" );
+			return result;
+		}
+
+		// Re-build the program list from the embedded source. Each entry was originally one compiled program
+		// (the FEATURE pseudo-program isn't in here - Serialize writes it straight from the native vfx).
+		var shaderSource = new ShaderSource { AbsolutePath = compiledFilePath };
+
+		// Share one compile context across all programs so included files are only loaded once per shader.
+		using var context = GetSharedContext();
+
+		foreach ( var (name, source) in embedded )
+		{
+			if ( !Enum.TryParse<ShaderProgramType>( name, out var programType ) )
+			{
+				Log.Warning( $"Unknown shader program '{name}' in embedded source of {compiledFilePath}" );
+				return result;
+			}
+
+			var program = new ProgramSource { ProgramType = programType };
+			shaderSource.Programs.Add( program );
+
+			var success = await program.RecompileFromMaskedSource( compileOptions, vfx, source, context, result, token );
+			if ( !success )
+				return result;
+		}
+
+		token.ThrowIfCancellationRequested();
+
+		vfx.native.FinalizeCompile();
+		vfx.native.InitializeWrite();
+
+		// Re-embed the source so the output stays recompilable next time it goes out of date.
+		var bytes = shaderSource.Serialize( vfx, result, serializeSource: true );
+
+		// GenerateResourceBytes picks the resource compiler by file extension and only knows ".shader" (the source),
+		// not ".shader_c" (the compiled output) - so hand it the source-equivalent name. The bytes are what matter;
+		// the caller writes them to the .shader_c path.
+		var sourceName = compiledFilePath.EndsWith( "_c", StringComparison.OrdinalIgnoreCase )
+			? compiledFilePath[..^2]
+			: compiledFilePath;
+
+		result.CompiledShader = CompileResourceFile( sourceName, bytes );
+		result.Success = result.CompiledShader is not null;
+
+		return result;
 	}
 
 	// Mounted null in ShaderCompiler.exe, Assets doesn't contain all projects in editor
@@ -136,9 +262,14 @@ public static class ShaderCompile
 		// Open the source file
 		var source = await System.IO.File.ReadAllTextAsync( s.AbsolutePath );
 
-		foreach ( var program in s.Programs )
+		// Share one compile context across all programs so included files are only loaded once per shader.
+		using var context = GetSharedContext();
+
+		// Snapshot - the loop awaits per program, so anything touching the list while a
+		// compile is in flight would invalidate a live enumerator.
+		foreach ( var program in s.Programs.ToArray() )
 		{
-			var success = await program.Compile( compileOptions, vfx, source, result, token, s.AbsolutePath, s.RelativePath );
+			var success = await program.Compile( compileOptions, vfx, source, context, result, token, s.AbsolutePath, s.RelativePath );
 
 			if ( !success )
 				return result;
@@ -156,7 +287,7 @@ public static class ShaderCompile
 
 		// convert to a resource file
 		result.CompiledShader = CompileResourceFile( s.AbsolutePath, bytes );
-		result.Success = true;
+		result.Success = result.CompiledShader is not null;
 
 		// done
 		return result;
@@ -167,10 +298,13 @@ public static class ShaderCompile
 	/// </summary>
 	static unsafe byte[] CompileResourceFile( string filename, byte[] data )
 	{
+		// resourcecompiler only loads in tools mode
+		if ( !Application.IsEditor )
+			return ShaderSource.WriteResourceFile( filename, data, ShaderTools.GetResourceVersion() );
+
 		fixed ( byte* dataPtr = data )
 		{
-			using CUtlBuffer buffer = IResourceCompilerSystem.GenerateResourceBytes( filename, (IntPtr)dataPtr, data.Length );
-			return buffer.ToArray();
+			return IResourceCompilerSystem.GenerateResourceBytes( filename, (IntPtr)dataPtr, data.Length );
 		}
 	}
 
@@ -180,7 +314,18 @@ public static class ShaderCompile
 		return new CompiledCombo( result, program, staticCombo, dynamicCombo );
 	}
 
-	internal static ShaderCompileContext GetSharedContext( ShaderProgramType programType )
+	/// <summary>
+	/// How many combos to compile at once: <see cref="ShaderCompileOptions.MaxThreads"/> if set, otherwise one per core
+	/// </summary>
+	internal static int ComboThreads( ShaderCompileOptions options )
+	{
+		if ( options.MaxThreads > 0 )
+			return options.MaxThreads;
+
+		return Environment.ProcessorCount;
+	}
+
+	internal static ShaderCompileContext GetSharedContext()
 	{
 		return new ShaderCompileContext( native.CreateSharedContext() );
 	}

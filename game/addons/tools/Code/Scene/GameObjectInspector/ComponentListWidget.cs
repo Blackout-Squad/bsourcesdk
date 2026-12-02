@@ -168,48 +168,62 @@ public class ComponentListWidget : Widget
 		undoScope = null;
 	}
 
-	void ContextMenu( IBlowoutGameSystem component, Menu menu, string title )
+	void ContextMenu( IBlowoutGameSystem system, Editor.Menu menu, string title )
 	{
+		AddLayoutOptions( system, menu );
+
 		if ( SerializedObject.IsMultipleTargets )
 		{
-			ContextMenuMultiple( component, menu, title );
+			ContextMenuMultiple( system, menu, title );
 			return;
 		}
 
 		var gameObject = SerializedObject.Targets.OfType<GameObject>().Single();
 		var componentList = gameObject.Components;
 
-		var editable = !component.SystemMode.HasFlag( BlowoutSystemMode.EditorReadonly );
+		var editable = !system.SystemMode.HasFlag( BlowoutSystemMode.EditorReadonly );
 
-		if ( editable )
+		// BlowoutTeamSoft: reset, ordering, clipboard and prefab actions only apply to components
+		if ( system is Component component )
 		{
-			if ( component is Component comps )
+			if ( editable )
 			{
-
 				menu.AddOption( "Reset", "restart_alt", action: () =>
 				{
 					var session = SceneEditorSession.Resolve( gameObject );
 					using var scene = session.Scene.Push();
-					using ( session.UndoScope( $"Reset {component.GetType().Name}" ).WithComponentChanges( comps ).Push() )
+					using ( session.UndoScope( $"Reset {component.GetType().Name}" ).WithComponentChanges( component ).Push() )
 					{
-						comps.Reset();
+						component.Reset();
 					}
 				} );
 
 				menu.AddSeparator();
 
-				var componentIndex = componentList.GetAll().ToList().IndexOf( comps );
+				var componentIndex = componentList.GetAll().ToList().IndexOf( component );
 				var componentId = component.Id;
 				var canMoveUp = componentList.Count > 1 && componentIndex > 0;
 				var canMoveDown = componentList.Count > 1 && componentIndex < componentList.Count - 1;
+
+				menu.AddOption( "Move to Top", "vertical_align_top", action: () =>
+				{
+					var session = SceneEditorSession.Resolve( gameObject );
+					using var scene = session.Scene.Push();
+					using ( session.UndoScope( "Change Component Order" ).WithGameObjectChanges( component.GameObject, GameObjectUndoFlags.Components ).Push() )
+					{
+						component.Components.Move( component, -componentIndex );
+					}
+
+					Rebuild();
+				} ).Enabled = canMoveUp;
 
 				menu.AddOption( "Move Up", "expand_less", action: () =>
 				{
 					var session = SceneEditorSession.Resolve( gameObject );
 					using var scene = session.Scene.Push();
-					using ( session.UndoScope( "Change Component Order" ).WithGameObjectChanges( comps.GameObject, GameObjectUndoFlags.Components ).Push() )
+					using ( session.UndoScope( "Change Component Order" ).WithGameObjectChanges( component.GameObject, GameObjectUndoFlags.Components ).Push() )
 					{
-						comps.Components.Move( comps, -1 );
+						component.Components.Move( component, -1 );
 					}
 
 					Rebuild();
@@ -219,10 +233,23 @@ public class ComponentListWidget : Widget
 				{
 					var session = SceneEditorSession.Resolve( gameObject );
 					using var scene = session.Scene.Push();
-					using ( session.UndoScope( "Change Component Order" ).WithGameObjectChanges( comps.GameObject, GameObjectUndoFlags.Components ).Push() )
+					using ( session.UndoScope( "Change Component Order" ).WithGameObjectChanges( component.GameObject, GameObjectUndoFlags.Components ).Push() )
 					{
-						comps.Components.Move( comps, +1 );
+						component.Components.Move( component, +1 );
 					}
+
+					Rebuild();
+				} ).Enabled = canMoveDown;
+
+				menu.AddOption( "Move to Bottom", "vertical_align_bottom", action: () =>
+				{
+					var session = SceneEditorSession.Resolve( gameObject );
+					using var scene = session.Scene.Push();
+					using ( session.UndoScope( "Change Component Order" ).WithGameObjectChanges( component.GameObject, GameObjectUndoFlags.Components ).Push() )
+					{
+						component.Components.Move( component, componentList.Count - componentIndex - 1 );
+					}
+
 					Rebuild();
 				} ).Enabled = canMoveDown;
 
@@ -232,50 +259,39 @@ public class ComponentListWidget : Widget
 				{
 					var session = SceneEditorSession.Resolve( gameObject );
 					using var scene = session.Scene.Push();
-					using ( session.UndoScope( $"Cut {comps.GetType().Name} Component" ).WithComponentDestructions( comps ).Push() )
+					using ( session.UndoScope( $"Cut {component.GetType().Name} Component" ).WithComponentDestructions( component ).Push() )
 					{
-						comps.CopyToClipboard();
+						component.CopyToClipboard();
 						component.Destroy();
 					}
 				} );
 			}
-		}
 
-		if ( component is Component comp )
-		{
-			menu.AddOption( $"Copy {title}", "copy_all", action: () => comp.CopyToClipboard() );
-		}
+			menu.AddOption( $"Copy {title}", "copy_all", action: () => component.CopyToClipboard() );
 
-		if ( editable )
-		{
-			bool clipboardComponent = SceneEditor.HasComponentInClipboard();
-			if ( component is Component compf )
+			if ( editable )
 			{
-				menu.AddOption( "Paste Values", "content_paste", action: () => compf.PasteValues() ).Enabled = clipboardComponent;
-				menu.AddOption( "Paste As New", "content_paste_go", action: () => compf.GameObject.PasteComponent() ).Enabled = clipboardComponent;
+				bool clipboardComponent = SceneEditor.HasComponentInClipboard();
+				menu.AddOption( "Paste Values", "content_paste", action: () => component.PasteValues() ).Enabled = clipboardComponent;
+				menu.AddOption( "Paste As New", "content_paste_go", action: () => component.GameObject.PasteComponent() ).Enabled = clipboardComponent;
 			}
-		}
 
-		menu.AddSeparator();
+			menu.AddSeparator();
 
-		if ( component is Component compd )
-		{
-
-			if ( component.SystemGameObject is GameObject sandboxGameobject && sandboxGameobject.IsPrefabInstance )
+			if ( component.GameObject.IsPrefabInstance )
 			{
-				var isComponentModified = EditorUtility.Prefabs.IsComponentInstanceModified( compd );
+				var isComponentModified = EditorUtility.Prefabs.IsComponentInstanceModified( component );
 
 				var prefabName = EditorUtility.Prefabs.GetOuterMostPrefabName( component );
-
 
 				var revertChangesActionName = "Revert Changes";
 				menu.AddOption( revertChangesActionName, "history", action: () =>
 				{
 					var session = SceneEditorSession.Resolve( gameObject );
 					using var scene = session.Scene.Push();
-					using ( session.UndoScope( revertChangesActionName ).WithComponentChanges( compd ).Push() )
+					using ( session.UndoScope( revertChangesActionName ).WithComponentChanges( component ).Push() )
 					{
-						EditorUtility.Prefabs.RevertComponentInstanceChanges( compd );
+						EditorUtility.Prefabs.RevertComponentInstanceChanges( component );
 					}
 				} ).Enabled = isComponentModified;
 
@@ -284,23 +300,21 @@ public class ComponentListWidget : Widget
 				{
 					var session = SceneEditorSession.Resolve( gameObject );
 					using var scene = session.Scene.Push();
-					EditorUtility.Prefabs.ApplyComponentInstanceChangesToPrefab( compd );
+					EditorUtility.Prefabs.ApplyComponentInstanceChangesToPrefab( component );
 
 				} ).Enabled = isComponentModified;
 
-
 				menu.AddSeparator();
 			}
-
 		}
 
 		menu.AddOption( "Remove Component", "remove", action: () =>
 		{
 			var session = SceneEditorSession.Resolve( gameObject );
 			using var scene = session.Scene.Push();
-			using ( session.UndoScope( $"Remove {component.GetType().Name} Component" ).WithBlowoutGameSystemDestructions( component ).Push() )
+			using ( session.UndoScope( $"Remove {system.GetType().Name} Component" ).WithBlowoutGameSystemDestructions( system ).Push() )
 			{
-				component.Destroy();
+				system.Destroy();
 			}
 		} );
 
@@ -311,13 +325,13 @@ public class ComponentListWidget : Widget
 			{
 				var session = SceneEditorSession.Resolve( gameObject );
 				using var scene = session.Scene.Push();
-				using ( session.UndoScope( $"Replace {component.GetType().Name} Component" ).WithBlowoutGameSystemDestructions( component ).WithComponentCreations().Push() )
+				using ( session.UndoScope( $"Replace {system.GetType().Name} Component" ).WithBlowoutGameSystemDestructions( system ).WithComponentCreations().Push() )
 				{
-					var go = (GameObject)component.SystemGameObject;
-					var jso = component is IBlowoutSerializable serializable ?
-									serializable.Serialize( null ).ToJson().AsObject() : 
-									component is Sandbox.Component sndbxComp ? sndbxComp.Serialize().AsObject() : null;
-					component.Destroy();
+					var go = (GameObject)system.SystemGameObject;
+					var jso = system is IBlowoutSerializable serializable ?
+									serializable.Serialize( null ).ToJson().AsObject() :
+									system is Sandbox.Component sandboxComponent ? sandboxComponent.Serialize().AsObject() : null;
+					system.Destroy();
 					var newComponent = go.Components.Create( t );
 					newComponent.DeserializeImmediately( jso );
 				}
@@ -326,16 +340,44 @@ public class ComponentListWidget : Widget
 
 		menu.AddSeparator();
 
-		var t = EditorTypeLibrary.GetType( component.GetType() );
-		if ( t.SourceFile is not null )
+		var typeDescription = EditorTypeLibrary.GetType( system.GetType() );
+		if ( typeDescription.SourceFile is not null )
 		{
-			bool isPackage = component.GetType().Assembly.IsPackage();
-			var filename = System.IO.Path.GetFileName( t.SourceFile );
-			menu.AddOption( $"Open {filename}", "code", action: () => CodeEditor.OpenFile( t ) ).Enabled = isPackage;
+			var filename = System.IO.Path.GetFileName( typeDescription.SourceFile );
+			menu.AddOption( $"Open {filename}", "code", action: () => CodeEditor.OpenFile( typeDescription ) ).Enabled = CodeEditor.CanOpenFile( typeDescription.SourceFile );
 		}
 	}
 
-	void ContextMenuMultiple( IBlowoutGameSystem component, Menu menu, string title )
+	void AddLayoutOptions( IBlowoutGameSystem component, Editor.Menu menu )
+	{
+		menu.AddOption( "Collapse Others", "unfold_less", action: () =>
+		{
+			foreach ( var (entry, sheet) in current )
+			{
+				sheet.SetExpanded( entry == component );
+			}
+		} ).Enabled = current.Count > 1;
+
+		menu.AddOption( "Collapse All", "unfold_less", action: () =>
+		{
+			foreach ( var sheet in current.Values )
+			{
+				sheet.SetExpanded( false );
+			}
+		} );
+
+		menu.AddOption( "Expand All", "unfold_more", action: () =>
+		{
+			foreach ( var sheet in current.Values )
+			{
+				sheet.SetExpanded( true );
+			}
+		} );
+
+		menu.AddSeparator();
+	}
+
+	void ContextMenuMultiple( IBlowoutGameSystem component, Editor.Menu menu, string title )
 	{
 		var componentList = ((GameObject)component.SystemGameObject).Components;
 		var index = componentList.GetAll( component.GetType(), FindMode.EverythingInSelf ).ToList().IndexOf( component );
@@ -445,15 +487,17 @@ public class ComponentListWidget : Widget
 		var t = EditorTypeLibrary.GetType( component.GetType() );
 		if ( t.SourceFile is not null )
 		{
-			bool isPackage = component.GetType().Assembly.IsPackage();
 			var filename = System.IO.Path.GetFileName( t.SourceFile );
-			menu.AddOption( $"Open {filename}", "open_in_new", action: () => CodeEditor.OpenFile( t ) ).Enabled = isPackage;
+			menu.AddOption( $"Open {filename}", "open_in_new", action: () => CodeEditor.OpenFile( t ) ).Enabled = CodeEditor.CanOpenFile( t.SourceFile );
 		}
 	}
 
+	// Made once: passing the method itself would make a delegate every frame
+	Func<int> componentHash;
+
 	public void Frame()
 	{
-		if ( SetContentHash( BuildComponentHash, 0.2f ) )
+		if ( SetContentHash( componentHash ??= BuildComponentHash, 0.2f ) )
 		{
 			Rebuild();
 		}

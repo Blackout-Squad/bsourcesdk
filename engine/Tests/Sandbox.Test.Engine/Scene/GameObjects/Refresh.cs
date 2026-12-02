@@ -18,10 +18,8 @@ public class RefreshTest : SceneTest
 	{
 		_oldTypeLibrary = Game.TypeLibrary;
 
-		TypeLibrary = new Sandbox.Internal.TypeLibrary();
-		TypeLibrary.AddAssembly( typeof( ModelRenderer ).Assembly, false );
-		TypeLibrary.AddAssembly( typeof( RefreshTestComponent ).Assembly, false );
-		TypeLibrary.AddAssembly( typeof( ComponentIdTest ).Assembly, false );
+		// Engine + this assembly, built once and shared
+		TypeLibrary = SharedTypeLibrary.EngineAndTests;
 
 		Game.TypeLibrary = TypeLibrary;
 	}
@@ -471,6 +469,38 @@ public class RefreshTest : SceneTest
 
 		var refreshedGrandChild2A = refreshedChild2.Children.FirstOrDefault( c => c.Name == "GrandChild2A" );
 		Assert.AreEqual( originalIds["GrandChild2A"], refreshedGrandChild2A.Id, "GrandChild2A ID should be preserved" );
+	}
+
+	[TestMethod]
+	public void RefreshPreservesBoneIdentityUnlessNetworkRefresh()
+	{
+		using var scope = new Scene().Push();
+
+		var go = new GameObject( true, "Object" );
+		const GameObjectFlags identityFlags = GameObjectFlags.Bone | GameObjectFlags.Attachment;
+		go.Flags = identityFlags | GameObjectFlags.ProceduralBone;
+
+		var json = go.Serialize( new GameObject.SerializeOptions { SerializeForUndo = true } );
+		Assert.AreEqual( (long)GameObjectFlags.ProceduralBone, json["Flags"].GetValue<long>() );
+
+		go.Flags = identityFlags | GameObjectFlags.Hidden | GameObjectFlags.Loading | GameObjectFlags.Error;
+		var redo = go.Serialize( new GameObject.SerializeOptions { SerializeForUndo = true } );
+
+		go.Deserialize( json, new GameObject.DeserializeOptions { IsRefreshing = true } );
+		Assert.AreEqual( identityFlags | GameObjectFlags.ProceduralBone, go.Flags,
+			"Undo must preserve bone/attachment identity without retaining unrelated runtime flags" );
+
+		go.Flags |= GameObjectFlags.Loading | GameObjectFlags.Error;
+		go.Deserialize( redo, new GameObject.DeserializeOptions { IsRefreshing = true } );
+		Assert.AreEqual( identityFlags | GameObjectFlags.Hidden, go.Flags,
+			"Redo must preserve bone/attachment identity while clearing procedural and unrelated runtime flags" );
+
+		go.Flags = GameObjectFlags.Hidden | GameObjectFlags.Loading;
+		var network = go.Serialize( new GameObject.SerializeOptions { SingleNetworkObject = true } );
+		go.Flags = identityFlags | GameObjectFlags.Error | GameObjectFlags.ProceduralBone;
+		go.Deserialize( network, new GameObject.DeserializeOptions { IsRefreshing = true, IsNetworkRefresh = true } );
+		Assert.AreEqual( GameObjectFlags.Hidden | GameObjectFlags.Loading, go.Flags,
+			"Network refresh must still replace all flags with the authoritative snapshot" );
 	}
 
 	// Helper method to find a child object in the JSON by name

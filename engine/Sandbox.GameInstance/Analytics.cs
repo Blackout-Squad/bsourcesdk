@@ -9,9 +9,7 @@ internal static class Analytics
 	static string gameIdent;
 	static string gameVersion;
 	static string mapIdent;
-	static string[] contentIdent;
-
-	static int lastHash;
+	static object net;
 
 	static RealTimeUntil timeUntilThink;
 
@@ -25,35 +23,43 @@ internal static class Analytics
 
 		timeUntilThink = Random.Shared.Float( 2, 4 );
 
-		gameIdent = Application.GameIdent;
-		gameVersion = Application.GamePackage?.Revision?.VersionId.ToString() ?? "";
-		mapIdent = Application.MapPackage?.FullIdent ?? "";
+		// Package identity is available during installation. Only a ready host or activated client
+		// has reached gameplay; failed downloads must never open an activity session.
+		var ready = IGameInstance.Current is { IsLoading: false }
+			&& (!Networking.IsActive || Networking.IsHost || Connection.Local?.State == Connection.ChannelState.Connected);
+		var nextGame = ready ? Application.GameIdent : null;
+		var gameChanged = gameIdent != nextGame;
+		var nextMap = Application.Map?.Text ?? "";
+		var mapChanged = mapIdent != nextMap;
+		gameIdent = nextGame;
+		gameVersion = VersionText( Application.GamePackage?.Revision?.VersionId );
+		mapIdent = nextMap;
 
-		// get a list of installed packages
-		contentIdent = PackageManager.ActivePackages
-								.Where( x => x.Package is RemotePackage )
-								.Select( x => x.Package.FullIdent )
-								.ToArray();
+		// Steam counts the workshop items' playtime from what the backend's told - games and maps alike
+		if ( ready && !Application.IsEditor && !Application.IsDedicatedServer )
+			Storage.SetPlaying( Application.GamePackage?.WorkshopId ?? 0, Application.Map?.WorkshopId ?? 0 );
+		else
+			Storage.SetPlaying();
 
-		CheckHash();
+		if ( gameChanged ) timeUntilNextUpdate = 0;
+		else if ( mapChanged ) timeUntilNextUpdate = 1.0f;
+
 		TryUpdateActivity();
 	}
 
-	static void CheckHash()
+	static long? lastVersionId;
+	static string lastVersionText = "";
+
+	// The game's version as text, made again only when it changes
+	static string VersionText( long? versionId )
 	{
-		var hc = new HashCode();
+		if ( versionId != lastVersionId )
+		{
+			lastVersionId = versionId;
+			lastVersionText = versionId?.ToString() ?? "";
+		}
 
-		hc.Add( gameIdent );
-		hc.Add( mapIdent );
-
-		for ( int i = 0; i < contentIdent.Length; i++ )
-			hc.Add( contentIdent[i] );
-
-		if ( lastHash == hc.ToHashCode() )
-			return;
-
-		lastHash = hc.ToHashCode();
-		timeUntilNextUpdate = 1.0f; // debounce
+		return lastVersionText;
 	}
 
 	internal static void TryUpdateActivity()
@@ -62,7 +68,40 @@ internal static class Analytics
 			return;
 
 		timeUntilNextUpdate = 60.0f * 1.0f;
+		net = SampleNetwork();
 
-		Task.Run( () => Api.Activity.UpdateActivity( gameIdent, gameVersion, mapIdent, contentIdent ) );
+		var serverAddons = Application.IsDedicatedServer
+			? PackageManager.ActivePackages.Where( x => x.Package is RemotePackage ).Select( x => x.Package.FullIdent ).ToArray()
+			: null;
+
+		Api.Activity.QueueUpdate( gameIdent, gameVersion, mapIdent, serverAddons, net );
+	}
+
+	internal static void GameClosed()
+	{
+		if ( Application.IsHeadless || Application.IsEditor || Application.IsDedicatedServer ) return;
+		gameIdent = null;
+		timeUntilThink = 0;
+		Api.Activity.QueueUpdate( null, null, null, null );
+	}
+
+	/// <summary>
+	/// Solo, hosting or joined, and how many others were there - playing alone is the norm for new players.
+	/// And how many are in our party, 0 without one.
+	/// </summary>
+	static object SampleNetwork()
+	{
+		var party = PartyRoom.Current?.MemberCount ?? 0;
+
+		if ( !Networking.IsActive )
+			return new { mode = "solo", players = 1, max = 1, party };
+
+		return new
+		{
+			mode = Networking.IsHost ? "host" : "client",
+			players = Connection.All.Count( x => x.State == Connection.ChannelState.Connected ),
+			max = Networking.MaxPlayers,
+			party,
+		};
 	}
 }

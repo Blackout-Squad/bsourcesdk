@@ -5,6 +5,7 @@ namespace Sandbox.UI;
 /// <summary>
 /// Keyboard (and mouse) key press <see cref="PanelEvent"/>.
 /// </summary>
+[Expose]
 public record ButtonEvent
 {
 	/// <summary>
@@ -48,16 +49,24 @@ public record ButtonEvent
 
 	internal ButtonEvent( ButtonCode button, bool pressed, KeyboardModifiers modifiers )
 	{
-		Button = InputEventQueue.NormalizeButtonName( button.ToString() );
+		Button = InputEventQueue.NormalizeButtonName( button );
 		Pressed = pressed;
-		VirtualKey = InputSystem.ButtonCodeToVirtualKey( button );
+		VirtualKey = Sandbox.Engine.KeyTranslation.ButtonCodeToVirtualKey( button );
 		KeyboardModifiers = modifiers;
 	}
 
 	internal ButtonEvent( ButtonCode button, bool pressed )
 	{
-		Button = InputEventQueue.NormalizeButtonName( button.ToString() );
+		Button = InputEventQueue.NormalizeButtonName( button );
 		Pressed = pressed;
+	}
+
+	internal ButtonEvent( string button, bool pressed, int virtualKey, KeyboardModifiers modifiers )
+	{
+		Button = InputEventQueue.NormalizeButtonName( button );
+		Pressed = pressed;
+		VirtualKey = virtualKey;
+		KeyboardModifiers = modifiers;
 	}
 
 	public override string ToString() => $"{Button} {(Pressed ? "pressed" : "released")}";

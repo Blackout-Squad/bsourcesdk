@@ -7,13 +7,40 @@ namespace Sandbox.Diagnostics;
 internal static partial class Logging
 {
 	static bool _initialized;
+	static bool _initializing;
+	static readonly object InitializeLock = new();
+
+	/// <summary>
+	/// Set up NLog and the default rule, once. Every <see cref="Logger"/> calls this: one made on another thread while the
+	/// first is still setting up waits for the rules, rather than logging against none (<see cref="ShouldLog"/> said no and
+	/// kept saying it for that logger).
+	/// </summary>
 	internal static void InitializeConfig()
 	{
-		if ( _initialized )
+		if ( System.Threading.Volatile.Read( ref _initialized ) )
 			return;
 
-		_initialized = true;
+		lock ( InitializeLock )
+		{
+			// A logger made by the set-up itself (the same thread, the lock being reentrant) carries on
+			if ( _initialized || _initializing )
+				return;
 
+			_initializing = true;
+			try
+			{
+				Configure();
+			}
+			finally
+			{
+				_initializing = false;
+				System.Threading.Volatile.Write( ref _initialized, true );
+			}
+		}
+	}
+
+	static void Configure()
+	{
 		var config = new NLog.Config.LoggingConfiguration();
 
 #pragma warning disable CA2000 // Dispose objects before losing scope
@@ -27,7 +54,7 @@ internal static partial class Logging
 			{
 				var frames = logEvent.StackTrace.GetFrames().Skip( 1 ).Take( 10 ).Where( x => x.GetMethod().DeclaringType.Name != "Logger" );
 				var stack = string.Join( "\n", frames.Select( x => $"\t\t{x.GetMethod()?.DeclaringType?.Name}.{x.GetMethod()?.Name} - {x.GetFileName()}:{x.GetFileLineNumber()}" ) );
-				if ( stack.StartsWith( "\t\tEngineLoop.Print - " ) ) return "";
+				if ( stack.StartsWith( "\t\tLogging.PrintNative - " ) ) return "";
 
 				return $"\n{stack}\n";
 			} );
@@ -35,7 +62,8 @@ internal static partial class Logging
 
 		var appName = Process.GetCurrentProcess().ProcessName.Split( '.' )[0];
 
-		var gamePath = System.Environment.GetEnvironmentVariable( "FACEPUNCH_ENGINE", EnvironmentVariableTarget.User );
+		var gamePath = System.Environment.GetEnvironmentVariable( "FACEPUNCH_ENGINE" );
+		gamePath ??= System.Environment.GetEnvironmentVariable( "FACEPUNCH_ENGINE", EnvironmentVariableTarget.User );
 		gamePath ??= AppContext.BaseDirectory;
 
 #pragma warning disable CA2000 // Dispose objects before losing scope
@@ -44,14 +72,14 @@ internal static partial class Logging
 #pragma warning restore CA2000 // Dispose objects before losing scope
 		{
 			FileName = System.IO.Path.Combine( gamePath, $"logs/{appName}.log" ),
-			ArchiveFileName = System.IO.Path.Combine( gamePath, "logs/" + appName + "-${date:format=yyyy-MM-dd}.zip" ),
+			ArchiveFileName = System.IO.Path.Combine( gamePath, "logs/" + appName + "-${date:format=yyyy-MM-dd}.log" ),
 			ArchiveOldFileOnStartup = true,
 			ArchiveAboveSize = 512 * 1024 * 1024,
 			ArchiveEvery = FileArchivePeriod.Day,
 			OpenFileCacheSize = 10,
 			MaxArchiveFiles = 10,
 			KeepFileOpen = true,
-			EnableArchiveFileCompression = true,
+			EnableArchiveFileCompression = false,
 
 
 			//DeleteOldFileOnStartup = true,
@@ -122,8 +150,12 @@ internal static partial class Logging
 
 	public static void SetRule( string wildcard, LogLevel minimumLevel )
 	{
-		Rules[wildcard] = minimumLevel;
-		RuleCache.Clear();
+		// Under the cache's lock, as ShouldLog reads both: an answer worked out against the old rules can't land after the clear
+		lock ( RuleCache )
+		{
+			Rules[wildcard] = minimumLevel;
+			RuleCache.Clear();
+		}
 	}
 
 	internal static Dictionary<string, LogLevel> Rules = new();
@@ -163,7 +195,15 @@ internal static partial class Logging
 	public static bool Enabled { get; set; } = true;
 	internal static bool PrintToConsole { get; set; } = true;
 
+	/// <summary>
+	/// Where what the current thread logs is also written, if anywhere: the log of the content build job it works for
+	/// (ContentCompilerHost).
+	/// </summary>
+	internal static Func<StringBuilder> Capture;
+
 	internal static event Action<LogEvent> OnMessage;
+	// Runs on the emitting thread, before dispatch loses its AsyncLocal game context.
+	internal static event Action<LogEvent> OnEmitted;
 	internal static Action<Exception> OnException;
 
 	/// <summary>
@@ -182,6 +222,8 @@ internal static partial class Logging
 
 	internal static void Write( in LogEvent e )
 	{
+		OnEmitted?.Invoke( e );
+
 		if ( ThreadSafe.IsMainThread && callDepth < 3 )
 		{
 			try
@@ -237,11 +279,12 @@ internal static partial class Logging
 	internal static void RegisterEngineLogger( int id, string v )
 	{
 		v = $"engine/{v}";
-		Loggers.Add( v );
+		lock ( Loggers ) Loggers.Add( v );
 	}
 
+	// Loggers are constructed from any thread
 	internal static void RegisterLogger( string name )
 	{
-		Loggers.Add( name );
+		lock ( Loggers ) Loggers.Add( name );
 	}
 }

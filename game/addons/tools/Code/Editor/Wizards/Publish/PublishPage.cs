@@ -7,7 +7,7 @@ partial class PublishWizard : BaseWizard
 
 	ResourcePublishContext context;
 
-	public override string Title => $"Upload to {Global.BackendTitle}";
+	public override string Title => "Publisher";
 	public override string Icon => "upload_file";
 
 	private PublishWizard( Project project, ResourcePublishContext publishContext )
@@ -15,12 +15,11 @@ partial class PublishWizard : BaseWizard
 		Project = project;
 		context = publishContext;
 
-		if ( context != null )
-		{
-			ConfigureResource();
-		}
-
+		BuildHeaderRight( HeaderRight );
 		AddSteps();
+
+		// Compiles while the first page is filled in - the badge in the header says how it's going
+		_ = CompileAsync();
 	}
 
 	protected void AddSteps()
@@ -32,53 +31,73 @@ partial class PublishWizard : BaseWizard
 			CanUploadSourceFiles = context?.CanIncludeSourceFiles ?? true
 		} );
 
-		// Show license warnings for games/maps/scenes that reference cloud assets
 		var projectType = Project.Config.Type;
-		if ( projectType is "game" or "map" && CloudAsset.GetAssetReferences( true ).Count > 0 )
+
+		if ( projectType == "game" )
 		{
-			AddStep( new LicenseCheckWizardPage() { Project = Project, PublishConfig = Config } );
+			AddStep( new AssetReviewWizardPage() { Project = Project, PublishConfig = Config } );
 		}
 
-		if ( Project.HasCodePath() )
+		if ( ProjectPublisher.PublishesToWorkshop( Project ) )
 		{
-			AddStep( new CompileWizardPage() { Project = Project, PublishConfig = Config } );  // compile everything
+			AddStep( new WorkshopUploadPage() { Project = Project, PublishConfig = Config } );    // files to the item picked on the first page, then make live
+		}
+		else
+		{
+			AddStep( new UploadWizardPage() { Project = Project, PublishConfig = Config } );       // upload files
+			AddStep( new FinalizeWizardPage() { Project = Project, PublishConfig = Config } );     // make live
 		}
 
-		AddStep( new UploadWizardPage() { Project = Project, PublishConfig = Config } );       // upload files
-		AddStep( new UploadMediaPage() { Project = Project, PublishConfig = Config } );           // upload files
-		AddStep( new FinalizeWizardPage() { Project = Project, PublishConfig = Config } );        // make live
 		AddStep( new SuccessWizardPage() { Project = Project, PublishConfig = Config } );     // make live
 
 		Current = Steps.First();
 	}
+
+	/// <summary>
+	/// What a revision's called if nobody says otherwise
+	/// </summary>
+	static string DefaultChangeTitle() => $"Changes on {DateTime.UtcNow:yyyy-MM-dd}";
 
 	public override void OnSave()
 	{
 		EditorUtility.Projects.Updated( Project );
 	}
 
-	public static PublishWizard Open( Project project, ResourcePublishContext publishContext = default )
+	[Event( "compile.complete" )]
+	void OnCompileComplete( CompileGroup group )
 	{
-		var w = new PublishWizard( project, publishContext );
-		w.CreateWindow( 800, 600 );
-		return w;
+		if ( !IsValid || !group.BuildResult.Success || compileState == CompileState.Compiling ) return;
+
+		// Not while it's uploading - the upload has the code it started with
+		if ( Current?.FinishTask is { IsCompleted: false } ) return;
+
+		// It failed and they've fixed it - or code that's in this publish changed. Editor-only recompiles don't matter.
+		var publishedChanged = Config.CompilerOutput is not null && group.BuildResult.Output.Any( output =>
+			Config.CompilerOutput.Any( published => published.Compiler.AssemblyName == output.Compiler.AssemblyName ) );
+
+		if ( compileState == CompileState.Failed || publishedChanged )
+			_ = CompileAsync();
 	}
 
 	/// <summary>
-	/// Take ResourcePublishContext and apply any changes to Project
-	/// which we will assume is a temporary project, and we're uploading
-	/// an asset, rather than a game.
+	/// Opens the appropriate publisher for the project. Addons use the single-page Workshop publisher.
 	/// </summary>
-	void ConfigureResource()
+	public static void Open( Project project, ResourcePublishContext publishContext = default )
 	{
-		if ( context.IncludeCode )
+		if ( !ProjectPublisher.CanPublish( project ) )
 		{
-			//
-			// We don't have a better way right now. In the future
-			// we'll allow them to define which code to include and whatever.
-			//
-			Project.RootDirectory = Project.Current.RootDirectory;
+			EditorUtility.DisplayDialog( "Can't Publish", "Mount projects ship with the game and can't be published." );
+			return;
 		}
+
+		if ( ProjectPublisher.PublishesOnlyToWorkshop( project ) )
+		{
+			WorkshopPublisher.Open( project );
+			return;
+		}
+
+		var w = new PublishWizard( project, publishContext );
+		w.CreateWindow( 1235, 800 );
 	}
 }
 

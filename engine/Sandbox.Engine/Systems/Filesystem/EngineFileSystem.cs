@@ -8,7 +8,6 @@ internal static class EngineFileSystem
 {
 	public static LocalFileSystem Root { get; private set; }
 	public static BaseFileSystem Config { get; private set; }
-	public static BaseFileSystem Addons { get; private set; }
 	public static BaseFileSystem Data { get; private set; }
 	public static BaseFileSystem CoreContent { get; private set; }
 	public static BaseFileSystem Mounted => GlobalContext.Current.FileMount;
@@ -57,6 +56,7 @@ internal static class EngineFileSystem
 		if ( Application.IsEditor )
 		{
 			LibraryContent = new AggregateFileSystem();
+			Root.CreateDirectory( "/.source2/temp" );
 			EditorTemporary = Root.CreateSubSystem( "/.source2/temp" );
 		}
 
@@ -68,17 +68,16 @@ internal static class EngineFileSystem
 			CoreContent.CreateAndMount( Root, "/core/" );
 
 			Assets.CreateAndMount( Root, "/core/" );
-			Assets.CreateAndMount( Root, "/addons/base/Assets" );
 		}
 		else
 		{
 			CoreContent.CreateAndMount( Root, "/core/" );
-			CoreContent.CreateAndMount( Root, "/addons/base/Assets/" );
 			CoreContent.CreateAndMount( Root, "/addons/citizen/Assets/" );
+			CoreContent.CreateAndMount( Root, "/addons/content/Assets/" );
 
 			Assets.CreateAndMount( Root, "/core/" );
-			Assets.CreateAndMount( Root, "/addons/base/Assets/" );
 			Assets.CreateAndMount( Root, "/addons/citizen/Assets/" );
+			Assets.CreateAndMount( Root, "/addons/content/Assets/" );
 		}
 	}
 
@@ -92,17 +91,6 @@ internal static class EngineFileSystem
 
 		Root.CreateDirectory( "/config" );
 		Config = Root.CreateSubSystem( "/config" );
-	}
-
-	/// <summary>
-	/// Setup Addons parameter (there's no reason for this to exist now?)
-	/// </summary>
-	internal static void InitializeAddonsFolder( string name = "/addons" )
-	{
-		Assert.NotNull( name );
-		Assert.NotNull( Root );
-
-		Addons = Root.CreateSubSystem( "/addons" );
 	}
 
 	/// <summary>
@@ -140,14 +128,12 @@ internal static class EngineFileSystem
 	/// </summary>
 	internal static void Shutdown()
 	{
+		BakeCache.Close();
 		Root = null;
 		Config = null;
 
 		DownloadedFiles?.Dispose();
 		DownloadedFiles = null;
-
-		Addons?.Dispose();
-		Addons = null;
 
 		Root?.Dispose();
 		Root = null;
@@ -158,9 +144,32 @@ internal static class EngineFileSystem
 		CoreContent.Mount( new LocalFileSystem( v ) );
 	}
 
-	internal static void AddAssetPath( string ident, string path )
+	internal static void AddAssetPath( string ident, string path, bool tail = false, IReadOnlyList<string> nativePrefixes = null )
 	{
-		Mounted.Mount( new LocalFileSystem( path ) );
-		NativeEngine.FullFileSystem.AddProjectPath( "xxx", path );
+		(Mounted ?? Assets).Mount( new LocalFileSystem( path ) );
+
+		if ( nativePrefixes is not null )
+		{
+			var modName = $"mod_{ident}";
+			NativeEngine.EngineGlue.AddSearchPath( path, modName, !tail );
+			NativeEngine.EngineGlue.MarkPathIDByRequestOnly( modName, true );
+			// Hammer's external map compile builds -searchpaths from PROJECT and mod_cloud.
+			NativeEngine.EngineGlue.AddSearchPath( path, "PROJECT", !tail );
+
+			foreach ( var prefix in nativePrefixes )
+			{
+				NativeEngine.EngineGlue.AddPrefixedSearchPath( path, "GAME", !tail, prefix );
+				NativeEngine.EngineGlue.AddPrefixedSearchPath( path, "CONTENT", !tail, prefix );
+			}
+		}
+		else if ( tail )
+		{
+			NativeEngine.FullFileSystem.AddCloudPath( $"mod_{ident}", path );
+			NativeEngine.EngineGlue.AddSearchPath( path, "PROJECT", false );
+		}
+		else
+		{
+			NativeEngine.FullFileSystem.AddProjectPath( ident, path );
+		}
 	}
 }

@@ -32,6 +32,7 @@ namespace NativeEngine
 		public TextureCreationConfig_t GetWithFixes()
 		{
 			var fix = this;
+			fix.m_nNumMipLevels = Math.Max( fix.m_nNumMipLevels, (short)1 );
 
 			bool isDepth = fix.m_nImageFormat.IsDepthFormat();
 			if ( isDepth )
@@ -57,7 +58,10 @@ namespace NativeEngine
 namespace Sandbox
 {
 
-	[StructLayout( LayoutKind.Sequential )]
+	/// <summary>
+	/// Shared configuration for creating runtime textures.
+	/// </summary>
+	[Expose, StructLayout( LayoutKind.Sequential )]
 	public struct TextureBuilder
 	{
 		internal TextureCreationConfig_t _config;
@@ -208,6 +212,7 @@ namespace Sandbox
 		/// <param name="format">Texture format</param>
 		public TextureBuilder WithFormat( ImageFormat format )
 		{
+			format.ThrowIfInvalid( allowDefault: true );
 			_config.m_nImageFormat = format;
 			return this;
 		}
@@ -279,15 +284,32 @@ namespace Sandbox
 		/// <exception cref="ArgumentException">Thrown when the texture size is invalid, i.e. less then or equal to 0 on either axis.</exception>
 		public readonly Texture Create( string name = null, bool anonymous = true, ReadOnlySpan<byte> data = default, int dataLength = 0 )
 		{
+			if ( Application.IsShuttingDown )
+				return null;
+
 			// matt: wtf does this accept a Span which has a length and an int length parameter for... ???
 
 			if ( _config.m_nWidth <= 0 || _config.m_nHeight <= 0 )
 				throw new ArgumentException( $"Couldn't create texture - invalid size - {_config.m_nWidth} x {_config.m_nHeight}" );
 
+			if ( _config.m_nImageFormat == ImageFormat.Default )
+			{
+				var builder = this;
+				builder._config.m_nImageFormat = ImageFormat.RGBA8888;
+				return builder.Create( name, anonymous, data, dataLength );
+			}
+
+			_config.m_nImageFormat.ThrowIfInvalid();
+
 			var depth = _config.m_nDepth;
 			var faces = 1;
 			if ( _config.m_nFlags.Contains( RuntimeTextureSpecificationFlags.TSPEC_CUBE_TEXTURE ) )
 				faces *= 6;
+			if ( _config.m_nFlags.Contains( RuntimeTextureSpecificationFlags.TSPEC_TEXTURE_ARRAY ) )
+			{
+				faces *= depth;
+				depth = 1;
+			}
 
 			var mips = (_config.m_nNumMipLevels <= 0) ? 1 : _config.m_nNumMipLevels;
 			var memoryRequiredWithMips = ImageLoader.GetMemRequired( _config.m_nWidth, _config.m_nHeight, depth, mips, _config.m_nImageFormat ) * faces;
@@ -306,7 +328,7 @@ namespace Sandbox
 
 			// HERE'S WHERE WE SANITY CHECK EVERYTHING TO PREVENT FUCKUPS
 
-			var memoryRequired = ImageLoader.GetMemRequired( _config.m_nWidth, _config.m_nHeight, _config.m_nDepth, _config.m_nImageFormat, false ) * faces;
+			var memoryRequired = ImageLoader.GetMemRequired( _config.m_nWidth, _config.m_nHeight, depth, _config.m_nImageFormat, false ) * faces;
 			if ( dataLength != memoryRequired && dataLength != memoryRequiredWithMips )
 				throw new Exception( $"{dataLength} is wrong for this texture! {memoryRequired:n0} bytes are required (or {memoryRequiredWithMips:n0} with mips)! You sent {dataLength:n0} bytes!" );
 
@@ -317,7 +339,7 @@ namespace Sandbox
 		{
 			fixed ( byte* dataPtr = data )
 			{
-				return Texture.Create( string.IsNullOrEmpty( name ) ? "unnamed" : name, anonymous, this, data.IsEmpty ? IntPtr.Zero : (IntPtr)dataPtr, data.Length );
+				return Texture.Create( name, anonymous, this, data.IsEmpty ? IntPtr.Zero : (IntPtr)dataPtr, data.Length );
 			}
 		}
 	}

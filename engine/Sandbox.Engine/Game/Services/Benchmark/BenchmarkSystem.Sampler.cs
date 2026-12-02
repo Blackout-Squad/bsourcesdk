@@ -16,6 +16,11 @@ public partial class BenchmarkSystem
 			/// </summary>
 			public double P5 { get; set; }
 			/// <summary>
+			/// The value below which 50% of the samples fall (the median). Robust to the
+			/// hitch tail — prefer this over <see cref="Avg"/> when comparing the typical frame.
+			/// </summary>
+			public double P50 { get; set; }
+			/// <summary>
 			/// The value below which 95% of the samples fall (the 95th percentile).
 			/// </summary>
 			public double P95 { get; set; }
@@ -97,6 +102,7 @@ public partial class BenchmarkSystem
 				Avg = samples.Count() > 0 ? samples.Average() : 0,
 				Sum = samples.Count() > 0 ? samples.Sum() : 0,
 				P5 = Percentile( 5 ),
+				P50 = Percentile( 50 ),
 				P95 = Percentile( 95 ),
 				P99 = Percentile( 99 ),
 				P99_9 = Percentile( 99.9 ),
@@ -122,19 +128,19 @@ public partial class BenchmarkSystem
 		/// </returns>
 		private double Percentile( double percentile )
 		{
+			if ( samples.Count == 0 )
+				return 0;
+
 			var sortedSequence = samples.OrderBy( n => n ).ToList();
 			double position = (sortedSequence.Count + 1) * percentile / 100.0;
+			if ( position <= 1 )
+				return sortedSequence[0];
+			if ( position >= sortedSequence.Count )
+				return sortedSequence[^1];
+
 			int index = (int)position - 1;
 			double fraction = position - Math.Floor( position );
-
-			if ( index + 1 < sortedSequence.Count )
-			{
-				return sortedSequence[index] + fraction * (sortedSequence[index + 1] - sortedSequence[index]);
-			}
-			else
-			{
-				return sortedSequence[index];
-			}
+			return sortedSequence[index] + fraction * (sortedSequence[index + 1] - sortedSequence[index]);
 		}
 
 		/// <summary>

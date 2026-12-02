@@ -46,12 +46,7 @@ public sealed class TemporaryEffect : Component, Component.ExecuteInEditor
 				return;
 		}
 
-		if ( WaitForChildEffects && HasActiveEffects() )
-		{
-			return;
-		}
-
-		if ( timeAlive > DestroyAfterSeconds )
+		if ( timeAlive > DestroyAfterSeconds && (!WaitForChildEffects || !HasActiveEffects()) )
 		{
 			DestroyGameObject();
 		}
@@ -66,8 +61,11 @@ public sealed class TemporaryEffect : Component, Component.ExecuteInEditor
 		{
 			if ( !go.Enabled ) return false;
 
-			foreach ( var component in go.Components.GetAll() )
+			// Indexed, because foreaching GetAll() boxes an enumerator per object per frame
+			var components = go.Components;
+			for ( int i = 0; i < components.Count; i++ )
 			{
+				var component = components.GameSystemAt( i );
 				if ( component is ITemporaryEffect te && component.IsActive && te.IsActive )
 					return true;
 			}

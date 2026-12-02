@@ -10,84 +10,95 @@ public static partial class Inventory
 		internal int DefinitionId;
 
 		public int Id => DefinitionId;
-		public string Name { get; private set; }
-		public string Description { get; private set; }
-		public string DescriptionWithMeta { get; private set; }
-		public string IconUrl { get; private set; }
-		public string IconUrlLarge { get; private set; }
-		public string PackageIdent { get; private set; }
-		public string Category { get; private set; }
-		public bool StoreHidden { get; private set; }
-		public string Asset { get; private set; }
-		public string Rarity { get; private set; }
-		public DateTime? SellStart { get; private set; }
-		public DateTime? SellEnd { get; private set; }
+		public string Name { get { LoadProperties(); return field; } private set; }
+		public string Description { get { LoadProperties(); return field; } private set; }
+		public string DescriptionWithMeta { get { LoadProperties(); return field; } private set; }
+		public string IconUrl { get { LoadProperties(); return field; } private set; }
+		public string IconUrlLarge { get { LoadProperties(); return field; } private set; }
+		public string PackageIdent { get { LoadProperties(); return field; } private set; }
+		public string Category { get { LoadProperties(); return field; } private set; }
+		public bool StoreHidden { get { LoadProperties(); return field; } private set; }
+		public string Asset { get { LoadProperties(); return field; } private set; }
+		public string Rarity { get { LoadProperties(); return field; } private set; }
+		public DateTime? SellStart { get { LoadProperties(); return field; } private set; }
+		public DateTime? SellEnd { get { LoadProperties(); return field; } private set; }
+
+		/// <summary>
+		/// Can it be bought and sold on the Steam Community Market
+		/// </summary>
+		public bool Marketable { get { LoadProperties(); return field; } private set; }
+
+		/// <summary>
+		/// What the Steam Community Market lists it as - its name unless it's been given another
+		/// </summary>
+		public string MarketHashName { get { LoadProperties(); return field; } private set; }
+
+		/// <summary>
+		/// Its listing on the Steam Community Market, or null if it isn't marketable
+		/// </summary>
+		public string MarketUrl => Marketable && !string.IsNullOrEmpty( MarketHashName )
+			? $"https://steamcommunity.com/market/listings/{Application.AppId}/{Uri.EscapeDataString( MarketHashName )}"
+			: null;
 
 		/// <summary>
 		/// If we're for sale, this is our price
 		/// </summary>
-		public CurrencyValue Price { get; private set; }
+		public CurrencyValue Price => _prices.GetPrice( DefinitionId, basePrice: false );
 
 		/// <summary>
 		/// If we're for sale but on sale, this is our regular price
 		/// </summary>
-		public CurrencyValue BasePrice { get; private set; }
+		public CurrencyValue BasePrice => _prices.GetPrice( DefinitionId, basePrice: true );
 
-		Dictionary<string, string> _props = new();
+		volatile bool propertiesLoaded;
+		readonly object propertiesLock = new();
 
 		public ItemDefinition( int id )
 		{
 			DefinitionId = id;
-
-			UpdateProperties();
 		}
 
-		void UpdateProperties()
+		// Reading every property from Steam is slow across the whole catalog, so only do it for definitions that are used.
+		void LoadProperties()
 		{
-			var properties = NativeEngine.SteamInventory.GetDefinitionProperty( DefinitionId, "" );
-			if ( properties is not null )
+			if ( propertiesLoaded ) return;
+
+			lock ( propertiesLock )
 			{
-				var parray = properties.Split( ",", StringSplitOptions.RemoveEmptyEntries );
-
-				foreach ( var entry in parray )
-				{
-					var val = NativeEngine.SteamInventory.GetDefinitionProperty( DefinitionId, entry );
-					_props[entry] = val;
-				}
+				if ( propertiesLoaded ) return;
+				ReadProperties();
 			}
+		}
 
-			Name = _props.GetValueOrDefault( "name" );
-			Description = _props.GetValueOrDefault( "summary" );
-			DescriptionWithMeta = _props.GetValueOrDefault( "description" );
-			IconUrl = _props.GetValueOrDefault( "icon_url" );
-			IconUrlLarge = _props.GetValueOrDefault( "icon_url_large" );
-			PackageIdent = _props.GetValueOrDefault( "package" );
-			Category = _props.GetValueOrDefault( "clothing_cat" );
-			StoreHidden = _props.GetValueOrDefault( "store_hidden" ).ToBool();
-			Asset = _props.GetValueOrDefault( "asset" );
-			Rarity = _props.GetValueOrDefault( "rarity" );
+		void ReadProperties()
+		{
+			var json = SteamNative.Inventory.GetDefinitionProperties( DefinitionId );
+			var props = Json.Deserialize<Dictionary<string, string>>( json );
 
-			if ( _props.GetValueOrDefault( "sell_start" ) is string sellStartStr && int.TryParse( sellStartStr, out var sellStartInt ) )
+			Name = props.GetValueOrDefault( "name" );
+			Description = props.GetValueOrDefault( "summary" );
+			DescriptionWithMeta = props.GetValueOrDefault( "description" );
+			IconUrl = props.GetValueOrDefault( "icon_url" );
+			IconUrlLarge = props.GetValueOrDefault( "icon_url_large" );
+			PackageIdent = props.GetValueOrDefault( "package" );
+			Category = props.GetValueOrDefault( "clothing_cat" );
+			StoreHidden = props.GetValueOrDefault( "store_hidden" ).ToBool();
+			Asset = props.GetValueOrDefault( "asset" );
+			Rarity = props.GetValueOrDefault( "rarity" );
+			Marketable = props.GetValueOrDefault( "marketable" ).ToBool();
+			MarketHashName = props.GetValueOrDefault( "market_hash_name" ) is { Length: > 0 } hashName ? hashName : props.GetValueOrDefault( "name" );
+
+			if ( props.GetValueOrDefault( "sell_start" ) is string sellStartStr && int.TryParse( sellStartStr, out var sellStartInt ) )
 			{
 				SellStart = sellStartInt.ToDateTime();
 			}
 
-			if ( _props.GetValueOrDefault( "sell_end" ) is string sellEndStr && int.TryParse( sellEndStr, out var sellEndInt ) )
+			if ( props.GetValueOrDefault( "sell_end" ) is string sellEndStr && int.TryParse( sellEndStr, out var sellEndInt ) )
 			{
 				SellEnd = sellEndInt.ToDateTime();
 			}
-		}
 
-		internal void FetchPriceInformation( string currency )
-		{
-			Price = default;
-			BasePrice = default;
-
-			if ( NativeEngine.SteamInventory.GetDefinitionPrice( DefinitionId, out var price, out var baseprice ) )
-			{
-				Price = new CurrencyValue( (long)price, currency );
-				BasePrice = new CurrencyValue( (long)price, currency );
-			}
+			propertiesLoaded = true;
 		}
 	}
 }

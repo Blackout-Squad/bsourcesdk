@@ -4,13 +4,17 @@ using System;
 
 namespace Sandbox
 {
+	/// <summary>
+	/// Configures and creates an array of texture slices.
+	/// </summary>
+	[Expose]
 	public struct TextureArrayBuilder
 	{
 		internal TextureBuilder config = new();
 		internal int Width { set => config._config.m_nWidth = (short)value; }
 		internal int Height { set => config._config.m_nHeight = (short)value; }
 		internal int Count { set => config._config.m_nDepth = (short)value; } // Depth is used for count in rendersystemdx11
-		internal ImageFormat Format { set => config._config.m_nImageFormat = value; }
+		internal ImageFormat Format { set => config.WithFormat( value ); }
 
 
 		internal string _name = null;
@@ -142,7 +146,7 @@ namespace Sandbox
 		#endregion
 
 		/// <summary>
-		/// Provide a name to identify the texture by
+		/// Provide a name to identify the texture by, allowing it to be retrieved with <see cref="Texture.Load(string, bool)"/>.
 		/// </summary>
 		/// <param name="name">Desired texture name</param>
 		public TextureArrayBuilder WithName( string name )
@@ -243,10 +247,10 @@ namespace Sandbox
 
 			if ( _dataPtr != IntPtr.Zero )
 			{
-				return Texture.Create( string.IsNullOrEmpty( _name ) ? "unnamed" : _name, _asAnonymous, config, _dataPtr, _dataLength );
+				return Texture.Create( _name, _asAnonymous, config, _dataPtr, _dataLength );
 			}
 
-			return config.Create( string.IsNullOrEmpty( _name ) ? "unnamed" : _name, _asAnonymous, _data, _dataLength );
+			return config.Create( _name, _asAnonymous, _data, _dataLength );
 		}
 
 		/// Custom methods

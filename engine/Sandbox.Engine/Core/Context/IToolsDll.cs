@@ -17,11 +17,22 @@ internal unsafe interface IToolsDll
 	public void RunEvent<T>( Action<T> action );
 	public void Exiting();
 	public bool ConsoleFocus();
+	public void SetPlaying();
 	public void ExitPlaymode();
 
 	public void Spin();
 	public void RunFrame();
 	public void OnRender();
+
+	/// <summary>
+	/// Hides the editor cursor while the game captures relative mouse input.
+	/// </summary>
+	public void SetRelativeMouseOverride( bool relative );
+
+	/// <summary>
+	/// Whether the editor application is in the foreground, regardless of play-widget focus.
+	/// </summary>
+	public bool IsApplicationActive { get; }
 
 	public void OnFunctionKey( ButtonCode key, KeyboardModifiers modifiers );
 
@@ -38,9 +49,15 @@ internal unsafe interface IToolsDll
 	public object InspectedObject { get; set; }
 
 	/// <summary>
+	/// Gets the editor's thumbnail for a source image or authored texture, queuing a render if needed.
+	/// </summary>
+	Task<Bitmap> LoadTextureThumbnailAsync( string path, System.Threading.CancellationToken token );
+
+	/// <summary>
 	/// Is the game view visible, or is it in a tab in the background?
 	/// </summary>
 	public bool IsGameViewVisible { get; }
+	public GameSurface GameSurface { get; }
 
 	/// <summary>
 	/// A public interface to the active editor system
@@ -52,8 +69,4 @@ internal unsafe interface IToolsDll
 	/// </summary>
 	public Task OnInitializeHost();
 
-	/// <summary>
-	/// Get a thumbnail for the specified asset.Can return null if not immediately available. 
-	/// </summary>
-	Task<Bitmap> GetThumbnail( string filename );
 }

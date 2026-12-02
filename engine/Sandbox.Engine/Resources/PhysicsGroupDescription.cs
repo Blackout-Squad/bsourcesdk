@@ -16,14 +16,14 @@ public sealed class PhysicsGroupDescription : Resource
 
 	internal int CollisionAttributeCount => _native.GetCollisionAttributeCount();
 
-	internal PhysicsGroupDescription( CPhysicsData native )
+	internal PhysicsGroupDescription( CPhysicsData native, string name = null )
 	{
 		if ( native.IsNull ) throw new Exception( "CPhysicsData pointer cannot be null!" );
 
 		_native = native;
-		Name = native.GetResourceName();
+		Name = name ?? native.GetResourceName();
 
-		RegisterWeakResourceId( Name );
+		RegisterWeakResourceId( Name, native.GetGuid() );
 		Refresh();
 	}
 
@@ -42,11 +42,31 @@ public sealed class PhysicsGroupDescription : Resource
 		base.Destroy();
 	}
 
+	internal override void OnReloaded()
+	{
+		// The native resource has been reloaded in place (e.g. a map recompile
+		// rewrote world_physics.vphys) - rebuild our parts from the new data.
+		Dispose();
+		Refresh();
+
+		foreach ( var scene in Scene.AllIncludingUnlisted )
+		{
+			using var scope = scene.Push();
+
+			foreach ( var c in scene.GetAllComponents<IHasPhysicsDescription>() )
+			{
+				if ( c.Physics != this ) continue;
+
+				c.OnPhysicsReloaded();
+			}
+		}
+	}
+
 	/// <summary>
 	/// Create from a resource-system strong handle (e.g. from <see cref="NativeGlue.Resources.GetPhysics"/>).
 	/// Uses <see cref="NativeResourceCache"/> exactly like <see cref="Model.FromNative"/>.
 	/// </summary>
-	internal static PhysicsGroupDescription FromNative( CPhysicsData native )
+	internal static PhysicsGroupDescription FromNative( CPhysicsData native, string name = null )
 	{
 		if ( native.IsNull || !native.IsStrongHandleValid() )
 			return null;
@@ -58,20 +78,61 @@ public sealed class PhysicsGroupDescription : Resource
 			return existing;
 		}
 
-		var result = new PhysicsGroupDescription( native );
+		var result = new PhysicsGroupDescription( native, name );
 		NativeResourceCache.Add( instanceId, result );
 		return result;
+	}
+
+	public static PhysicsGroupDescription Create( string name, List<PhysicsBodyBuilder> bodies, List<Surface> surfaces = null )
+	{
+		ThreadSafe.AssertIsMainThread();
+		ArgumentNullException.ThrowIfNull( bodies );
+		if ( bodies.Count == 0 )
+			throw new ArgumentException( "Physics resources require at least one body.", nameof( bodies ) );
+
+		name = Resource.FixPath( name );
+		if ( string.IsNullOrWhiteSpace( name ) )
+			throw new ArgumentException( "Physics resources require a name.", nameof( name ) );
+
+		var descs = CPhysBodyDescArray.Create( bodies, surfaces: CPhysBodyDescArray.SurfaceIndices( surfaces ) );
+		try
+		{
+			var physics = MeshGlue.BuildAggregateData( descs );
+			if ( physics.IsNull || !physics.IsStrongHandleValid() )
+				throw new InvalidOperationException( $"Could not create physics resource '{name}'." );
+
+			return FromNative( physics, name );
+		}
+		finally
+		{
+			descs.DeleteThis();
+		}
 	}
 
 	/// <summary>
 	/// Load a <see cref="PhysicsGroupDescription"/> from a vphys resource path.
 	/// </summary>
-	public static PhysicsGroupDescription Load( string path )
+	public static PhysicsGroupDescription Load( string path ) => Load( (ResourceId)path );
+
+	internal static PhysicsGroupDescription Load( ResourceId id )
 	{
-		if ( string.IsNullOrWhiteSpace( path ) )
+		if ( id.Guid is Guid guid && guid != Guid.Empty )
+		{
+			if ( Game.Resources.TryGet<PhysicsGroupDescription>( guid, out var resource ) )
+				return resource;
+		}
+		else if ( string.IsNullOrWhiteSpace( id.Path ) )
 			return null;
 
-		return FromNative( NativeGlue.Resources.GetPhysics( path ) );
+		var path = id.Path;
+
+		// The resource system wants the source name, not the compiled one.
+		if ( path?.EndsWith( ".vphys_c", StringComparison.OrdinalIgnoreCase ) == true ) path = path[..^2];
+
+		if ( Game.Resources.TryGet<PhysicsGroupDescription>( path, out var cached ) )
+			return cached;
+
+		return FromNative( NativeGlue.Resources.GetPhysics( path, id.Guid ?? Guid.Empty ) );
 	}
 
 	internal void Dispose()
@@ -83,6 +144,8 @@ public sealed class PhysicsGroupDescription : Resource
 
 		_parts.Clear();
 		_joints.Clear();
+		_surfaces.Clear();
+		_tags.Clear();
 	}
 
 	readonly List<BodyPart> _parts = new();
@@ -101,16 +164,12 @@ public sealed class PhysicsGroupDescription : Resource
 
 	void Refresh()
 	{
-		_surfaces.Clear();
-
 		var surfaceCount = _native.GetSurfacePropertiesCount();
 		for ( int i = 0; i < surfaceCount; i++ )
 		{
 			var s = _native.GetSurfaceProperties( i );
 			_surfaces.Add( s.IsValid ? s.m_name : "default" );
 		}
-
-		_tags.Clear();
 
 		var attributeCount = _native.GetCollisionAttributeCount();
 		for ( int attributeIndex = 0; attributeIndex < attributeCount; attributeIndex++ )
@@ -126,8 +185,6 @@ public sealed class PhysicsGroupDescription : Resource
 			_tags.Add( tags );
 		}
 
-		_parts.Clear();
-
 		for ( int i = 0; i < _native.GetPartCount(); i++ )
 		{
 			var tx = _native.GetBoneCount() > 0 ? _native.GetBindPose( i ) : Transform.Zero;
@@ -135,8 +192,6 @@ public sealed class PhysicsGroupDescription : Resource
 
 			_parts.Add( new BodyPart( this, boneName, _native.GetPart( i ), tx ) );
 		}
-
-		_joints.Clear();
 
 		for ( int i = 0; i < _native.GetJointCount(); i++ )
 		{
@@ -203,6 +258,19 @@ public sealed class PhysicsGroupDescription : Resource
 		public float AngularDampingRatio => native.m_flAngularDampingRatio;
 		public float AngularStrength => native.m_flAngularStrength;
 
+		/// <summary>Whether the enabled linear motor drives a spring target instead of velocity.</summary>
+		public bool LinearMotorIsSpring => native.m_bLinearMotorIsSpring;
+		/// <summary>Whether the enabled angular motor drives a spring target instead of velocity.</summary>
+		public bool AngularMotorIsSpring => native.m_bAngularMotorIsSpring;
+		/// <summary>Linear spring motor target offset.</summary>
+		public float LinearTargetPosition => native.m_flLinearTargetPosition;
+		/// <summary>Hinge spring motor target angle in degrees.</summary>
+		public float AngularTargetAngle => native.m_flAngularTargetAngle.RadianToDegree();
+		/// <summary>Ball spring motor target rotation.</summary>
+		public Rotation AngularTargetRotation => native.m_qAngularTargetRotation;
+		/// <summary>Component-style friction override, or null to retain the creation path's default.</summary>
+		public float? Friction => native.m_bOverrideFriction ? native.m_flFriction : null;
+
 		public float LinearMin => native.GetLinearLimitMin();
 		public float LinearMax => native.GetLinearLimitMax();
 
@@ -242,6 +310,14 @@ public sealed class PhysicsGroupDescription : Resource
 		private List<Part> All { get; } = new();
 
 		public float Mass => native.m_flMass;
+		internal float InertiaScale
+		{
+			get
+			{
+				var scale = native.m_flInertiaScale;
+				return scale == 0 ? 1.0f : scale;
+			}
+		}
 		public float LinearDamping => native.m_flLinearDamping;
 		public float AngularDamping => native.m_flAngularDamping;
 		public bool OverrideMassCenter => native.m_bOverrideMassCenter;
@@ -399,6 +475,7 @@ public sealed class PhysicsGroupDescription : Resource
 		{
 			internal RnHullDesc_t native;
 			internal RnHull_t hull;
+			Line[] _gizmoLines;
 
 			public BBox Bounds { get; init; }
 
@@ -423,6 +500,21 @@ public sealed class PhysicsGroupDescription : Resource
 				}
 			}
 
+			// Resource outlines are immutable until this part is disposed during a reload.
+			internal ReadOnlySpan<Line> GetGizmoLines()
+			{
+				if ( _gizmoLines is null )
+				{
+					_gizmoLines = new Line[hull.GetEdgeCount()];
+					for ( var i = 0; i < _gizmoLines.Length; ++i )
+					{
+						hull.GetEdgeVertex( i, out var a, out var b );
+						_gizmoLines[i] = new Line( a, b );
+					}
+				}
+				return _gizmoLines;
+			}
+
 			public IEnumerable<Vector3> GetPoints()
 			{
 				for ( int i = 0; i < hull.GetVertexCount(); i++ )
@@ -435,6 +527,7 @@ public sealed class PhysicsGroupDescription : Resource
 			{
 				native = default;
 				hull = default;
+				_gizmoLines = null;
 			}
 		}
 
@@ -443,6 +536,7 @@ public sealed class PhysicsGroupDescription : Resource
 		{
 			internal RnMeshDesc_t native;
 			internal RnMesh_t mesh;
+			Triangle[] _gizmoTriangles;
 
 			public BBox Bounds { get; init; }
 
@@ -496,6 +590,27 @@ public sealed class PhysicsGroupDescription : Resource
 			}
 
 			/// <summary>
+			/// The surface of every triangle, in the same order as <see cref="GetIndices"/>. Null
+			/// when the whole mesh shares <see cref="Part.Surface"/>.
+			/// </summary>
+			public Surface[] GetTriangleSurfaces()
+			{
+				if ( Surfaces is null )
+					return null;
+
+				var count = mesh.GetTriangleCount();
+				var result = new Surface[count];
+
+				for ( int i = 0; i < count; i++ )
+				{
+					var index = mesh.GetTriangleMaterial( i );
+					result[i] = index >= 0 && index < Surfaces.Length ? Surfaces[index] : Surface;
+				}
+
+				return result;
+			}
+
+			/// <summary>
 			/// For debug rendering
 			/// </summary>
 			public IEnumerable<Triangle> GetTriangles()
@@ -507,11 +622,40 @@ public sealed class PhysicsGroupDescription : Resource
 				}
 			}
 
+			internal ReadOnlySpan<Triangle> GetGizmoTriangles()
+			{
+				if ( _gizmoTriangles is null )
+				{
+					_gizmoTriangles = new Triangle[mesh.GetTriangleCount()];
+					for ( var i = 0; i < _gizmoTriangles.Length; ++i )
+					{
+						mesh.GetTriangle( i, out var a, out var b, out var c );
+						_gizmoTriangles[i] = new Triangle( a, b, c );
+					}
+				}
+				return _gizmoTriangles;
+			}
+
 			internal override void Dispose()
 			{
 				native = default;
 				mesh = default;
+				_gizmoTriangles = null;
 			}
 		}
 	}
+}
+
+internal interface IHasPhysicsDescription
+{
+	/// <summary>
+	/// The <see cref="PhysicsGroupDescription"/> associated with this object.
+	/// </summary>
+	PhysicsGroupDescription Physics { get; }
+
+	/// <summary>
+	/// Called by the engine when the associated <see cref="PhysicsGroupDescription"/> is
+	/// reloaded. Implementing classes should rebuild any physics created from it.
+	/// </summary>
+	void OnPhysicsReloaded();
 }

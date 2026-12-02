@@ -30,6 +30,8 @@ public class AppSystem : IBlowoutGameProcessor
 {
 	protected Logger log = new Logger( "AppSystem" );
 	internal CMaterialSystem2AppSystemDict _appSystem { get; set; }
+	GameWindow gameWindow;
+	GameStartupWindow startupWindow;
 
 	[DllImport( "user32.dll", CharSet = CharSet.Unicode )]
 	private static extern int MessageBox( IntPtr hWnd, string text, string caption, uint type );
@@ -52,13 +54,35 @@ public class AppSystem : IBlowoutGameProcessor
 		// check core count, ram, os?
 		// rendersystemvulkan ends up checking gpu, driver, vram later on
 
-		MissingDependancyDiagnosis.Run();
 	}
 
 	public virtual void Init()
 	{
+		InstallRenderers();
+
 		GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
-		NetCore.InitializeInterop( Environment.CurrentDirectory );
+		try
+		{
+			NetCore.InitializeInterop( Environment.CurrentDirectory );
+		}
+		catch
+		{
+			if ( OperatingSystem.IsWindows() )
+			{
+				MissingDependancyDiagnosis.Run();
+			}
+			throw;
+		}
+	}
+
+	/// <summary>
+	/// Native's rendering pipeline gets its layers from Sandbox.SceneRenderer, which also renders cameras when
+	/// <c>r_managed_scene</c> is on. It references the engine, so it's registered with it here.
+	/// </summary>
+	protected static void InstallRenderers()
+	{
+		Application.IsShuttingDown = false;
+		SceneRenderer.EngineHooks.Install();
 	}
 
 	void SetupEnvironment()
@@ -72,6 +96,9 @@ public class AppSystem : IBlowoutGameProcessor
 		{
 			culture.DateTimeFormat.Calendar = new GregorianCalendar();
 		}
+
+		// Read only, game code reads it too and could otherwise change it in place
+		culture = CultureInfo.ReadOnly( culture );
 
 		CultureInfo.DefaultThreadCurrentCulture = culture;
 		CultureInfo.DefaultThreadCurrentUICulture = culture;
@@ -127,9 +154,11 @@ public class AppSystem : IBlowoutGameProcessor
 				MessageBox( IntPtr.Zero, $"An error occurred during running of the Blowout Engine: {e.Message} \n\n Stack: {e.StackTrace}", "Error while initialize Blowout Engine", 0x10 );
 			}
 
+			// Made once, the loop would otherwise allocate a closure every frame
+			Action pumpFrame = () => RunFrame();
 			while ( RunFrame() )
 			{
-				BlockingLoopPumper.Run( () => RunFrame() );
+				BlockingLoopPumper.Run( pumpFrame );
 			}
 
 			Shutdown();
@@ -143,6 +172,10 @@ public class AppSystem : IBlowoutGameProcessor
 			Console.WriteLine( $"Error: ({e.GetType()}) {e.Message}" );
 
 			CrashShutdown();
+
+			// Only get here if native interop never came up, so Plat_ExitProcess wasn't available.
+			// Rethrow so the real startup error is what the runtime reports.
+			throw;
 		}
 	}
 
@@ -156,27 +189,43 @@ public class AppSystem : IBlowoutGameProcessor
 	/// <summary>
 	/// Emergency shutdown for crash scenarios. Uses Plat_ExitProcess to immediately
 	/// terminate without running finalizers, DLL destructors, or creating dumps.
+	/// Returns if native interop isn't initialized, so the caller can let the exception propagate.
 	/// </summary>
 	void CrashShutdown()
 	{
 		// Best effort to sve and flush things.
 		// Might now work because we are in an unstable state.
 
+		try { startupWindow?.Dispose(); } catch { }
 		try { ConVarSystem.SaveAll(); } catch { }
 
 		try { ErrorReporter.Flush(); } catch { }
+
+		try { Api.Activity.SetExitReason( "crash" ); } catch { }
 
 		try { Api.Shutdown(); } catch { }
 
 		try { NLog.LogManager.Shutdown(); } catch { }
 
-		NativeEngine.EngineGlobal.Plat_ExitProcess( 1 );
+		try { NativeEngine.EngineGlobal.Plat_ExitProcess( 1 ); } catch { }
 	}
 
 	public virtual void Shutdown()
 	{
-        NativeErrorReporter.SetTag("shutdown_crash", "true");
-        BlowoutEngine.Current?.Stop();
+		Sandbox.Diagnostics.Profiler.Shutdown();
+		startupWindow?.Dispose();
+		startupWindow = null;
+
+		Editor.Mcp.McpPipeServer.Stop();
+
+		// Tag crash reports during shutdown so they can be filtered in Sentry
+		NativeErrorReporter.SetTag( "shutdown_crash", "true" );
+
+		// BlowoutTeamSoft.
+		BlowoutEngine.Current?.Stop();
+
+		Api.Activity.SetExitReason( "quit" );
+
 		// Make sure game instance is closed
 		IGameInstanceDll.Current?.CloseGame();
 
@@ -196,6 +245,7 @@ public class AppSystem : IBlowoutGameProcessor
 		IToolsDll.Current?.Exiting();
 		IMenuDll.Current?.Exiting();
 		IGameInstanceDll.Current?.Exiting();
+		TextureWebStreaming.ClearPrefetch();
 
 		// Flush API
 		Api.Shutdown();
@@ -203,6 +253,12 @@ public class AppSystem : IBlowoutGameProcessor
 		SoundFile.Shutdown();
 		SoundHandle.Shutdown();
 		DedicatedServer.Shutdown();
+
+		if ( SteamApi.SteamClient.IsValid )
+			SteamApi.SteamClient.Cleanup();
+
+		// Game and menu code can keep scenes alive in statics, along with the models and textures they draw
+		Scene.DestroyAll();
 
 		// Flush queued scene object/world deletes that normally run at
 		// end-of-frame. During shutdown no frame is rendered, so native
@@ -212,10 +268,12 @@ public class AppSystem : IBlowoutGameProcessor
 
 		Engine.InputRouter.Shutdown();
 		Diagnostics.Logging.ClearListeners();
+		MenuUtility.ClearLoggers();
 
 		// Flush mount utility preview cache — holds strong refs to textures
 		Mounting.MountUtility.FlushCache();
 
+		ConsoleConfig.Shutdown();
 		ConVarSystem.ClearNativeCommands();
 
 		// Whatever package still exists needs to fuck off
@@ -224,11 +282,25 @@ public class AppSystem : IBlowoutGameProcessor
 		// Release all cached stylesheets — their Styles hold Lazy<Texture> refs
 		UI.StyleSheet.ResetStyleSheets();
 
+		// Prevent static constructors triggered during the teardown sweep below from loading new resources
+		Application.IsShuttingDown = true;
+
 		// Null all static native-resource and Panel references across every assembly loaded
 		// in this AppDomain — catches engine, base addon, menu addon, game dlls, etc.
 		// Only scan assemblies that actually reference the engine assembly; anything that
 		// doesn't reference it can't possibly hold statics of Texture, Panel, etc.
 		var engineAsmName = typeof( Texture ).Assembly.GetName().Name;
+		Type[] teardownTypes =
+		[
+			typeof( Texture ),
+			typeof( GpuBuffer ),
+			typeof( Model ),
+			typeof( Material ),
+			typeof( ComputeShader ),
+			typeof( Rendering.CommandList ),
+			typeof( UI.Panel )
+		];
+
 		foreach ( var asm in AppDomain.CurrentDomain.GetAssemblies() )
 		{
 			// The engine assembly itself always qualifies
@@ -244,12 +316,7 @@ public class AppSystem : IBlowoutGameProcessor
 			if ( !isEngineAsm && !isDynamic && !referencesEngine )
 				continue;
 
-			ReflectionUtility.NullStaticReferencesOfType( asm, typeof( Texture ) );
-			ReflectionUtility.NullStaticReferencesOfType( asm, typeof( Model ) );
-			ReflectionUtility.NullStaticReferencesOfType( asm, typeof( Material ) );
-			ReflectionUtility.NullStaticReferencesOfType( asm, typeof( ComputeShader ) );
-			ReflectionUtility.NullStaticReferencesOfType( asm, typeof( Rendering.CommandList ) );
-			ReflectionUtility.NullStaticReferencesOfType( asm, typeof( UI.Panel ) );
+			ReflectionUtility.NullStaticReferencesOfTypes( asm, teardownTypes );
 		}
 
 		Material.Shutdown();
@@ -258,6 +325,10 @@ public class AppSystem : IBlowoutGameProcessor
 
 		// Renderpipeline may hold onto native resources, clear them out
 		RenderPipeline.Shutdown();
+		ShadowMapperCallbacks.Shutdown();
+
+		// So may the managed scene renderer, if r_managed_scene loaded it
+		Rendering.ManagedSceneRendering.Shutdown();
 
 		// Destroy all cached render targets immediately — must happen before
 		// GlobalContext.Shutdown() so ResourceSystem is still alive for Unregister calls.
@@ -293,15 +364,31 @@ public class AppSystem : IBlowoutGameProcessor
 		GC.WaitForPendingFinalizers();
 
 		NativeResourceCache.HandleShutdownLeaks();
+		MainThread.RunQueues();
+		SceneWorld.FlushQueuedDeletes();
 
-		// print each scene that is leaked
-		foreach ( var leakedScene in Scene.All )
+		// Print each scene that is leaked
+		foreach ( var leakedScene in Scene.AllIncludingUnlisted )
 		{
 			log.Warning( $"Leaked scene {leakedScene.Id} during shutdown." );
 		}
 
-		// Shut the engine down (close window etc)
+		// Stop rendering before disposing the game window and its swap chain.
+		Graphics.Shutdown();
+		WindowInput.Shutdown();
+		SdlGamepads.Shutdown();
+
+		AsyncResourceLoader.Shutdown();
+
+		// No task continuation runs from here on: one left queued (a menu's Workshop query, say) would run in a later
+		// wait on this thread, the runtime's own at exit included, after the native dlls are unloaded
+		Tasks.SyncContext.Shutdown();
+
 		NativeEngine.EngineGlobal.SourceEngineShutdown( _appSystem, false );
+		// Qt window destruction during PreShutdown can enqueue more frame-end cleanup.
+		EngineLoop.DrainFrameEndDisposables();
+		gameWindow?.Dispose();
+		gameWindow = null;
 
 		if ( _appSystem.IsValid )
 		{
@@ -338,6 +425,9 @@ public class AppSystem : IBlowoutGameProcessor
 
 	protected void InitGame( AppSystemCreateInfo createInfo, string commandLine = null )
 	{
+		Bootstrap.StartStartupClock();
+		InstallRenderers();
+
 		commandLine ??= System.Environment.CommandLine;
 		commandLine = commandLine.Replace( ".dll", ".exe" ); // uck
 
@@ -364,13 +454,38 @@ public class AppSystem : IBlowoutGameProcessor
 		}
 
 		_appSystem.SetSteamAppId( (uint)Application.AppId );
-
-		if ( !NativeEngine.EngineGlobal.SourceEnginePreInit( commandLine, _appSystem ) )
+		if ( createInfo.WantsGameWindow && !Utility.CommandLine.HasSwitch( "-nowindow" ) )
 		{
-			throw new System.Exception( "SourceEnginePreInit failed" );
+			if ( !NativeEngine.EngineGlobal.SourceEngineInitStartupWindow( _appSystem ) )
+				throw new System.Exception( $"Couldn't initialize startup window: {NativeEngine.Sdl.GetError()}" );
+
+			Bootstrap.InitApplication( _appSystem, Environment.CurrentDirectory );
+			startupWindow = new GameStartupWindow( createInfo.WindowTitle );
 		}
 
-		Bootstrap.PreInit( _appSystem );
+
+		Bootstrap.PrepareTypeLibraries();
+		startupWindow?.UpdateProgress( 0.05f, "Starting graphics" );
+		if ( !NativeEngine.EngineGlobal.SourceEnginePreInit( commandLine, _appSystem ) )
+		{
+			startupWindow?.Dispose();
+			throw new System.Exception( "SourceEnginePreInit failed" );
+		}
+		if ( !Application.IsInitialized ) Bootstrap.InitApplication( _appSystem );
+		startupWindow?.UpdateProgress( 0.16f, "Loading the engine" );
+
+		Bootstrap.PreInit( () =>
+		{
+			WindowInput.Initialize();
+			if ( createInfo.WantsGameWindow )
+			{
+				gameWindow = new GameWindow( createInfo.WindowTitle, startupWindow );
+				startupWindow = null;
+			}
+
+			// Show the startup image before services initialize, and overlap their work with pipeline-cache loading.
+			_appSystem.StartBackgroundSystems();
+		} );
 
 		if ( createInfo.Flags.HasFlag( AppSystemFlags.IsStandaloneGame ) )
 		{
@@ -381,6 +496,10 @@ public class AppSystem : IBlowoutGameProcessor
 		{
 			throw new System.Exception( "SourceEngineInit returned false" );
 		}
+
+		Bootstrap.BeginResourceScan();
+		gameWindow?.InitializeRendering();
+		gameWindow?.UpdateStartupProgress( 0.22f, "Loading shaders" );
 
 #pragma warning disable CA2000
 		BlowoutInjectionContainer container = new BlowoutInjectionContainer();
@@ -407,11 +526,12 @@ public class AppSystem : IBlowoutGameProcessor
 		}
 
 		Bootstrap.Init();
+		gameWindow?.UpdateStartupProgress( 0.4f, Application.IsStandalone ? "Loading the game" : "Building the menu" );
 	}
 
 	protected void SetWindowTitle( string title )
 	{
-		_appSystem.SetAppWindowTitle( title );
+		gameWindow?.Title = title;
 	}
 
 	IntPtr steamApiDll = IntPtr.Zero;

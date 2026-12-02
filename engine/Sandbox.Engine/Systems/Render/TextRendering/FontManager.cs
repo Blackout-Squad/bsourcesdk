@@ -1,187 +1,256 @@
 ﻿using Sandbox.Engine;
 using SkiaSharp;
-using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using Topten.RichTextKit;
 
 namespace Sandbox;
 
-file class SKTypefaceEqualityComparer : IEqualityComparer<SKTypeface>
+/// <summary>
+/// Loads the font files under /fonts/ and picks the best face for a text style.
+/// </summary>
+internal class FontManager : FontMapper, ICharacterMatcher
 {
-	public bool Equals( SKTypeface x, SKTypeface y )
+	public static readonly FontManager Instance = new();
+
+	/// <summary>
+	/// One loaded font file. Menu fonts survive a game's Clear.
+	/// </summary>
+	record struct LoadedFont( SKTypeface Typeface, bool IsMenu );
+
+	// Older addons still ask for the Material Icons families by name: each is drawn with the Material Symbols style it became
+	static readonly Dictionary<string, string> LegacyIconFamilies = new( StringComparer.OrdinalIgnoreCase )
 	{
-		return x.FamilyName == y.FamilyName
-			&& x.FontWeight == y.FontWeight
-			&& x.FontSlant == y.FontSlant;
+		["Material Icons"] = "Material Symbols Outlined",
+		["Material Icons Outlined"] = "Material Symbols Outlined",
+		["Material Icons Round"] = "Material Symbols Rounded",
+		["Material Icons Rounded"] = "Material Symbols Rounded",
+		["Material Icons Sharp"] = "Material Symbols Sharp",
+	};
+
+	Dictionary<(string family, int weight, int width, SKFontStyleSlant slant), LoadedFont> _loadedFonts = new();
+	Dictionary<(string family, int weight, bool italic), SKTypeface> _cache = new();
+	List<FileWatch> _watchers = new();
+
+	// Only used under the loaded-fonts lock.
+	SKFont _fallbackFont;
+
+	static FontManager()
+	{
+		// Do a custom glyph matcher for Linux/Mac to custom handle COLRv0 Emojis
+		// They dont ship with vector emoji support on a system level, let's make it find
+		// A font that does.
+		if ( !OperatingSystem.IsWindows() )
+			FontFallback.CharacterMatcher = Instance;
 	}
 
-	public int GetHashCode( [DisallowNull] SKTypeface obj )
-	{
-		return HashCode.Combine( obj.FamilyName, obj.FontWeight, obj.FontSlant );
-	}
-}
-
-internal class FontManager : FontMapper
-{
-	public static FontManager Instance = new FontManager();
-
+	/// <summary>
+	/// Every family name we have a face for.
+	/// </summary>
 	public IEnumerable<string> FontFamilies
 	{
 		get
 		{
-			lock ( LoadedFonts )
+			lock ( _loadedFonts )
 			{
-				return LoadedFonts.Values.Select( x => x.Typeface.FamilyName ).Distinct().ToList();
+				return _loadedFonts.Keys.Select( x => x.family ).Distinct().ToList();
 			}
 		}
 	}
 
-	struct LoadedTypeface
-	{
-		public SKTypeface Typeface;
-		public bool IsMenu;
-	}
-	Dictionary<int, LoadedTypeface> LoadedFonts = new();
-	Dictionary<int, SKTypeface> Cache = new();
-
-	private void Load( System.IO.Stream stream )
-	{
-		if ( stream == null ) return;
-
-		var face = SKTypeface.FromStream( stream );
-		if ( face is null ) return;
-
-		bool isMenu = GlobalContext.Current == GlobalContext.Menu;
-
-		var hash = HashCode.Combine( face.FamilyName, face.FontWeight, face.FontSlant );
-		lock ( LoadedFonts )
-		{
-			if ( LoadedFonts.ContainsKey( hash ) )
-			{
-				face.Dispose();
-				return;
-			}
-
-			LoadedFonts[hash] = new()
-			{
-				Typeface = face,
-				IsMenu = isMenu
-			};
-		}
-
-		Log.Trace( $"Loaded font {face.FamilyName} weight {face.FontWeight} (IsMenu: {isMenu})" );
-	}
-
-	List<FileWatch> watchers = new();
-
+	/// <summary>
+	/// Load every .ttf and .otf under /fonts/ and keep watching the folder for new ones.
+	/// </summary>
 	public void LoadAll( BaseFileSystem fileSystem )
 	{
-		lock ( Cache )
+		lock ( _cache )
 		{
-			// empty cache new fonts can replace fallbacks and best-matches
-			Cache.Clear();
+			// new fonts can replace fallbacks and best-matches
+			_cache.Clear();
 		}
 
 		var fontFiles = fileSystem.FindFile( "/fonts/", "*.ttf", true )
 			.Union( fileSystem.FindFile( "/fonts/", "*.otf", true ) );
 
-		Parallel.ForEach( fontFiles, ( string font ) =>
+		Parallel.ForEach( fontFiles, font => Load( fileSystem.OpenRead( $"/fonts/{font}" ) ) );
+
+		foreach ( var pattern in new[] { "*.ttf", "*.otf" } )
 		{
-			Load( fileSystem.OpenRead( $"/fonts/{font}" ) );
-		} );
-
-		// Load any new fonts
-		var ttfWatch = fileSystem.Watch( $"*.ttf" );
-		ttfWatch.OnChanges += ( w ) => OnFontFilesChanged( w, fileSystem );
-		var otfWatch = fileSystem.Watch( $"*.otf" );
-		otfWatch.OnChanges += ( w ) => OnFontFilesChanged( w, fileSystem );
-
-		watchers.Add( ttfWatch );
-		watchers.Add( otfWatch );
+			var watch = fileSystem.Watch( pattern );
+			watch.OnChanges += w => OnFontFilesChanged( w, fileSystem );
+			_watchers.Add( watch );
+		}
 	}
 
-	private void OnFontFilesChanged( FileWatch w, BaseFileSystem fs )
+	private void OnFontFilesChanged( FileWatch watch, BaseFileSystem fileSystem )
 	{
-		lock ( Cache )
+		lock ( _cache )
 		{
-			Cache.Clear();
+			_cache.Clear();
 		}
 
-		foreach ( var file in w.Changes )
+		foreach ( var file in watch.Changes )
 		{
-			Load( fs.OpenRead( file ) );
+			Stream stream;
+			try
+			{
+				stream = fileSystem.OpenRead( file );
+			}
+			catch ( IOException e ) when ( e is FileNotFoundException or DirectoryNotFoundException )
+			{
+				// A deletion or unmount can leave a queued path with nothing to load.
+				continue;
+			}
+
+			Load( stream );
+		}
+	}
+
+	private void Load( System.IO.Stream stream )
+	{
+		if ( stream is null ) return;
+
+		var face = SKTypeface.FromStream( stream );
+		if ( face is null ) return;
+
+		bool isMenu = GlobalContext.Current == GlobalContext.Menu;
+		var key = (face.FamilyName, face.FontWeight, face.FontWidth, face.FontSlant);
+
+		lock ( _loadedFonts )
+		{
+			// the first file in wins, later copies of the same face are dropped
+			if ( !_loadedFonts.TryAdd( key, new LoadedFont( face, isMenu ) ) )
+			{
+				face.Dispose();
+				return;
+			}
+		}
+
+		Log.Trace( $"Loaded font {key.FamilyName} weight {key.FontWeight} width {key.FontWidth} (IsMenu: {isMenu})" );
+	}
+
+	/// <summary>
+	/// The face to draw this style with. Falls back to a system font when we don't have the family.
+	/// </summary>
+	public override SKTypeface TypefaceFromStyle( IStyle style, bool ignoreFontVariants )
+	{
+		var key = (style.FontFamily, style.FontWeight, style.FontItalic);
+
+		lock ( _cache )
+		{
+			if ( _cache.TryGetValue( key, out var cached ) ) return cached;
+		}
+
+		var face = GetBestTypeface( style );
+		if ( face is null )
+		{
+			// The default mapper also returns a face for missing families, so check availability separately.
+			if ( !string.IsNullOrEmpty( style.FontFamily ) )
+			{
+				using var systemFonts = SKFontManager.Default.GetFontStyles( style.FontFamily );
+				if ( systemFonts.Count == 0 )
+				{
+					Log.Warning( $"FontManager: Font '{style.FontFamily}' not found" );
+				}
+			}
+
+			face = Default.TypefaceFromStyle( style, ignoreFontVariants );
+		}
+
+		lock ( _cache )
+		{
+			_cache[key] = face;
+		}
+
+		return face;
+	}
+
+	/// <summary>
+	/// The closest face we have in the style's family: matching slant if there is one, then the
+	/// closest weight. Ties are settled by the faces themselves, never by the order they loaded in.
+	/// </summary>
+	private SKTypeface GetBestTypeface( IStyle style )
+	{
+		var family = style.FontFamily is { } asked && LegacyIconFamilies.TryGetValue( asked, out var symbols ) ? symbols : style.FontFamily;
+
+		lock ( _loadedFonts )
+		{
+			SKTypeface best = null;
+			(bool wrongSlant, int widthDistance, int weightDistance, int width, SKFontStyleSlant slant) bestRank = default;
+
+			foreach ( var (key, font) in _loadedFonts )
+			{
+				if ( !string.Equals( key.family, family, StringComparison.OrdinalIgnoreCase ) ) continue;
+
+				// Prefer the requested slant, then normal width, then the closest weight. Width and slant break ties.
+				bool italic = key.slant != SKFontStyleSlant.Upright;
+				int widthDistance = Math.Abs( key.width - (int)SKFontStyleWidth.Normal );
+				var rank = (italic != style.FontItalic, widthDistance, WeightDistance( key.weight, style.FontWeight ), key.width, key.slant);
+				if ( best is not null && rank.CompareTo( bestRank ) >= 0 ) continue;
+
+				bestRank = rank;
+				best = font.Typeface;
+			}
+
+			return best;
 		}
 	}
 
 	/// <summary>
-	/// Tries to get the best matching font for the given style.
-	/// Will return a matching font family with the closest font weight and optionally slant.
+	/// How far a face's weight is from the one asked for. Ties go the way CSS settles them:
+	/// heavier for 400 and anything above 500, lighter for the rest.
 	/// </summary>
-	private SKTypeface GetBestTypeface( IStyle style )
+	static int WeightDistance( int weight, int wanted )
 	{
-		lock ( LoadedFonts )
-		{
-			// Must be of same family
-			var familyFonts = LoadedFonts.Values.Select( x => x.Typeface )
-			.Where( x => string.Equals( x.FamilyName, style.FontFamily, StringComparison.OrdinalIgnoreCase ) );
-			if ( !familyFonts.Any() ) return null;
-
-			// Get matching slants, if no matching fallback to regular
-			var slantFonts = familyFonts.Where( x => x.IsItalic == style.FontItalic );
-			if ( slantFonts.Any() ) familyFonts = slantFonts;
-
-			// Finally get the closest font weight
-			return familyFonts.Select( x => new { x, distance = Math.Abs( x.FontWeight - style.FontWeight ) } )
-				.OrderBy( x => x.distance )
-				.First().x;
-		}
+		bool preferHeavier = wanted == 400 || wanted > 500;
+		bool preferredSide = (weight > wanted) == preferHeavier;
+		return Math.Abs( weight - wanted ) * 2 + (preferredSide ? 0 : 1);
 	}
 
-	public override SKTypeface TypefaceFromStyle( IStyle style, bool ignoreFontVariants )
-	{
-		var hash = HashCode.Combine( style.FontFamily, style.FontWeight, style.FontItalic );
-
-		lock ( Cache )
-		{
-			if ( Cache.TryGetValue( hash, out var cachedFace ) ) return cachedFace;
-		}
-
-		var f = GetBestTypeface( style );
-
-		// Fallback on system font
-		f ??= Default.TypefaceFromStyle( style, ignoreFontVariants );
-
-		lock ( Cache )
-		{
-			Cache[hash] = f;
-		}
-
-		return f;
-	}
-
+	/// <summary>
+	/// Drop every loaded font and stop watching for new ones. Menu fonts stay unless removeMenu is set.
+	/// </summary>
 	public void Clear( bool removeMenu )
 	{
-		foreach ( var watcher in watchers )
+		foreach ( var watcher in _watchers )
 		{
 			watcher.Dispose();
 		}
-		watchers.Clear();
+		_watchers.Clear();
 
-		lock ( LoadedFonts )
+		lock ( _loadedFonts )
 		{
-			foreach ( var (hash, font) in LoadedFonts.ToArray() )
+			_fallbackFont?.Dispose();
+			_fallbackFont = null;
+
+			foreach ( var (key, font) in _loadedFonts.ToArray() )
 			{
 				if ( !removeMenu && font.IsMenu )
 					continue;
 
-				LoadedFonts.Remove( hash );
-				font.Typeface?.Dispose();
+				_loadedFonts.Remove( key );
+				font.Typeface.Dispose();
 			}
 		}
 
-		lock ( Cache )
+		lock ( _cache )
 		{
-			Cache.Clear();
+			_cache.Clear();
 		}
 	}
-}
 
+	public SKTypeface MatchCharacter( string familyName, int weight, int width, SKFontStyleSlant slant, string[] bcp47, int character )
+	{
+		lock ( _loadedFonts )
+		{
+			var font = _fallbackFont ??= new SKFont();
+			foreach ( var loaded in _loadedFonts.Values )
+			{
+				font.Typeface = loaded.Typeface;
+				if ( font.ContainsGlyph( character ) )
+					return loaded.Typeface;
+			}
+		}
+
+		return SKFontManager.Default.MatchCharacter( familyName, weight, width, slant, bcp47, character );
+	}
+}

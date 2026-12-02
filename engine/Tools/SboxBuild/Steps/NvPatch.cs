@@ -22,8 +22,8 @@ internal class NvPatch
 			if ( !RunNvPatch( nvpatchPath, sboxPath ) )
 				return ExitCode.Failure;
 
-			Log.Info( "Step 2: Running nvpatch on sbox-dev.exe" );
-			string sboxDevPath = Path.Combine( rootDir, "game", "sbox-dev.exe" );
+			Log.Info( "Step 2: Running nvpatch on bsource-dev.exe" );
+			string sboxDevPath = Path.Combine( rootDir, "game", "bsource-dev.exe" );
 			if ( !RunNvPatch( nvpatchPath, sboxDevPath ) )
 				return ExitCode.Failure;
 

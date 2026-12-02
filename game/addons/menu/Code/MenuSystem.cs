@@ -5,7 +5,9 @@ global using System.Collections.Generic;
 global using System.Linq;
 global using System.Threading.Tasks;
 using MenuProject;
+using MenuProject.Modals;
 using MenuProject.Overlay.Overlays;
+using MenuProject.Platform;
 using Sandbox;
 using Sandbox.Audio;
 using Sandbox.Internal;
@@ -25,27 +27,67 @@ public partial class MenuSystem : IMenuSystem
 	{
 		Instance = this;
 
+		// Whatever the last run was on goes, before anything that asks is made
+		PlatformMenu.Reset();
+
 		// Creation order is important
 		// Panel created first will be on top
 
 		Dev = new DevLayer();
 
-		MenuUtility.SetModalSystem( new ModalSystem() );
 		MenuOverlay.Init();
+		MenuUtility.SetModalSystem( new ModalSystem() );
 
-		var startupGameIdent = MenuUtility.StartupGameIdent;
-		if ( !string.IsNullOrEmpty( startupGameIdent ) )
-		{
-			Game.Overlay.ShowGameModal( startupGameIdent );
-		}
+		// Made after the overlay, so its modals, toasts and the loading screen draw over it. Straight onto a game's
+		// menu - the one given on the command line, or the one picked last time. Not in the editor, where it's only
+		// up over the game being worked on - paused, or for what it opens (PlatformRoot.Visible).
+		PlatformRoot.Instance = new PlatformRoot();
+
+		if ( Application.IsEditor ) return;
+
+		PlatformMenu.Start();
+
+		_ = ShowStreamerModePromptIfNeeded();
+		_ = FetchResolutionsWhenIdle();
+	}
+
+	static async Task FetchResolutionsWhenIdle()
+	{
+		// Fetch resolutions early so opening the settings doesn't stutter later, but not while the menu is first appearing.
+		await GameTask.DelayRealtime( 3000 );
+		MenuProject.Settings.SettingsCatalog.FetchResolutions();
+	}
+
+	static async Task ShowStreamerModePromptIfNeeded()
+	{
+		await GameTask.DelayRealtime( 1500 );
+
+		if ( Preferences.StreamerMode ) return;
+
+		// Only inform the user about Streamer Mode once, then remember it across startups.
+		if ( Game.Cookies.Get<bool>( StreamerModePromptModal.CookieKey, false ) ) return;
+
+		// Enumerating every process can take tens of ms, so keep it off the main thread.
+		if ( !await RecordingSoftware.IsRunningAsync() ) return;
+
+		Game.Cookies.Set( StreamerModePromptModal.CookieKey, true );
+		ModalSystem.Instance?.Open( new StreamerModePromptModal() );
 	}
 
 	public void Shutdown()
 	{
+		// Deleting panels can resume a pending prompt or load while the overlay is coming down.
+		MenuUtility.SetModalSystem( null );
+		ModalSystem.Instance = null;
+
+		MenuProject.Multiplayer.GlobalChatService.Close();
 		gameClosingPanel?.Delete();
 		gameClosingPanel = null;
 
 		MenuOverlay.Shutdown();
+
+		PlatformRoot.Instance?.Delete();
+		PlatformRoot.Instance = null;
 
 		Dev?.Delete();
 		Dev = null;
@@ -54,24 +96,12 @@ public partial class MenuSystem : IMenuSystem
 		Instance = null;
 	}
 
-	Package oldGamePackage;
-
 	GameClosing gameClosingPanel;
 
 	public void Tick()
 	{
+		MenuProject.Multiplayer.GlobalChatService.Tick();
 		if ( Application.IsEditor ) return;
-
-		if ( oldGamePackage != MenuUtility.GamePackage )
-		{
-			oldGamePackage = MenuUtility.GamePackage;
-
-			if ( MenuUtility.GamePackage is not null )
-			{
-				var panel = new GameStarting();
-				panel.Parent = MenuOverlay.Instance.TopLeft;
-			}
-		}
 
 		TickEscapeToClose();
 		UpdateMusic();
@@ -79,7 +109,8 @@ public partial class MenuSystem : IMenuSystem
 
 	void TickEscapeToClose()
 	{
-		if ( Game.InGame )
+		// Held, a game's left for Sandbox's front - on a game's menu, there's nowhere to go
+		if ( Game.InGame && !Game.IsOnMenu )
 		{
 			var startDelay = 0.2f;
 			var holdDelay = 1.5f;
@@ -101,7 +132,8 @@ public partial class MenuSystem : IMenuSystem
 				{
 					gameClosingPanel?.Delete();
 					gameClosingPanel = null;
-					Game.Close();
+
+					PlatformMenu.LeaveToDefault();
 				}
 			}
 			else
@@ -134,88 +166,79 @@ public partial class MenuSystem : IMenuSystem
 		MenuOverlay.Question( message, icon, yes, no );
 	}
 
-	public string Url
+	/// <summary>
+	/// A friend's asked us into their party - it pops up where questions do, with who's asking and
+	/// who's in their party. See <see cref="PartyInviteToast"/>.
+	/// </summary>
+	public void OnPartyInvite( Friend from, Action accept, Action decline )
 	{
-		get => MainMenu.Instance.Navigator.CurrentUrl;
-		set => MainMenu.Instance.Navigator.Navigate( value );
+		PartyInviteToast.Show( from, accept, decline );
 	}
 
 	public bool ForceCursorVisible => DeveloperMode.Open || ChatOverlay.IsOpen;
 
 
-	class MenuMusic
-	{
-		public bool Enabled;
-		public float Volume;
-		public float TargetVolume = 0.5f;
-		string file;
-		MusicPlayer player;
+	SoundFile menuTrack;
+	SoundFile loadingTrack;
 
-		public MenuMusic( string filename )
-		{
-			file = filename;
-		}
+	/// <summary>
+	/// Volume multiplier for menu and loading screen music.
+	/// </summary>
+	[MenuConVar( "music_volume_menu", Help = "Menu music volume", Saved = true, Min = 0, Max = 1 )]
+	public static float MenuMusicVolume { get; set; } = 1.0f;
 
-		public void Update()
-		{
-			float targetVolume = Enabled ? 1 : 0;
-			if ( targetVolume == Volume )
-				return;
-
-			Volume = Volume.Approach( targetVolume, RealTime.SmoothDelta * 2.0f ); // 0.5s fade
-			if ( Volume <= 0.001f )
-			{
-				player?.Dispose();
-				player = null;
-				return;
-			}
-
-			if ( player is null )
-			{
-				try
-				{
-					player = MusicPlayer.Play( FileSystem.Mounted, file );
-				}
-				catch ( ArgumentException )
-				{
-					// music not found, fuck it
-					return;
-				}
-
-				player.Repeat = true;
-			}
-
-			player.Volume = Volume * TargetVolume;
-			player.Position = Vector3.Zero;
-			player.ListenLocal = true;
-			player.TargetMixer = Mixer.FindMixerByName( "music" );
-		}
-	}
-
-	MenuMusic menu = new MenuMusic( "music/menu-bg.wav" );
-	MenuMusic loading = new MenuMusic( "music/menu-loading.wav" );
-	MenuMusic avatar = new MenuMusic( "music/furniture_shop_loop.ogg" );
-
+	/// <summary>
+	/// Music is one shared channel, so only ever touch it when it's silent or playing one of our tracks.
+	/// A game's music carries on through loading screens and after it starts.
+	/// </summary>
 	void UpdateMusic()
 	{
-		bool isAvatarMenu = Game.ActiveScene?.Get<AvatarEditManager>() != null;
-		bool isLoadingScreen = LoadingScreen.IsVisible;
+		menuTrack ??= SoundFile.Load( "music/menu.mp3" );
+		loadingTrack ??= SoundFile.Load( "music/menu-loading.wav" );
 
-		menu.Enabled = false;
-		menu.Update();
+		var current = Game.Music.Track;
+		bool isOurs = current is null || current == menuTrack || current == loadingTrack;
+		if ( !isOurs )
+			return;
 
-		loading.Enabled = LoadingScreen.IsVisible && (IGameInstance.Current is null || IGameInstance.Current.IsLoading);
-		loading.Update();
+		bool isLoading = LoadingScreen.IsVisible && (IGameInstance.Current is null || IGameInstance.Current.IsLoading);
+		bool isInGame = IGameInstance.Current is not null;
 
-		avatar.Enabled = isAvatarMenu;
-		avatar.TargetVolume = 0.1f;
-		avatar.Update();
+		if ( isLoading )
+		{
+			Game.Music.Play( loadingTrack, fade: 0.5f, volume: 0.5f * MenuMusicVolume );
+		}
+		else if ( isInGame )
+		{
+			Game.Music.Stop( 0.5f );
+		}
+		else
+		{
+			Game.Music.Play( menuTrack, fade: 0.5f, volume: 0.1f * MenuMusicVolume );
+		}
 	}
 
 	void IMenuSystem.OnPackageClosed( Package package )
 	{
-		var panel = new GameClosedToast() { Package = package };
-		MenuOverlay.Instance.BottomRight.Queue( panel, duration: 0, clickToDismiss: false );
+		// Back onto its game's menu - unless it's switching, which is going somewhere else
+		if ( Application.IsEditor || PlatformMenu.IsSwitching ) return;
+
+		PlatformMenu.ReturnAfterClose( package );
+	}
+
+	/// <summary>
+	/// Open party setup without having to invite someone first.
+	/// </summary>
+	[MenuConCmd( "party_create" )]
+	public static async Task CreateParty()
+	{
+		if ( PartyRoom.Current is not null )
+		{
+			Log.Info( "Already in a party" );
+			return;
+		}
+
+		await PartyDeck.EnsurePartyExists();
 	}
 
 	[MenuConCmd( "menu_packageclosed" )]

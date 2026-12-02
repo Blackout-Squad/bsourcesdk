@@ -1,6 +1,6 @@
 ﻿namespace Sandbox;
 
-[Flags]
+[Flags, Expose]
 public enum GameObjectFlags
 {
 	None = 0,
@@ -80,17 +80,57 @@ public enum GameObjectFlags
 	/// Stops this object being interpolated, either via the network system or the physics system
 	/// </summary>
 	NoInterpolation = 16384,
+
+	/// <summary>
+	/// This object never moves during gameplay. Applies to children too.
+	/// Lets rendering, physics and navmesh make static optimizations.
+	/// </summary>
+	Static = 32768,
 }
 
 
 public partial class GameObject
 {
+	/// <summary>
+	/// Flags controlling this object's behavior and describing its current state.
+	/// </summary>
 	public GameObjectFlags Flags { get; set; } = GameObjectFlags.None;
+
+	private int _pendingLoads;
+
+	/// <summary>
+	/// Keep the loading flag set while any component or map on this object is loading.
+	/// </summary>
+	internal void BeginLoading()
+	{
+		_pendingLoads++;
+		Flags |= GameObjectFlags.Loading;
+	}
+
+	/// <summary>
+	/// Release one load, which may outlive its originating component.
+	/// </summary>
+	internal void EndLoading()
+	{
+		if ( --_pendingLoads == 0 )
+			Flags &= ~GameObjectFlags.Loading;
+	}
 
 	/// <summary>
 	/// True if this GameObject is being deserialized right now
 	/// </summary>
 	public bool IsDeserializing => Flags.Contains( GameObjectFlags.Deserializing );
+
+	/// <summary>
+	/// This object never moves during gameplay, letting rendering, physics and navmesh
+	/// make static optimizations. Children inherit this via <see cref="GameObjectFlags.Static"/>
+	/// on any ancestor.
+	/// </summary>
+	public bool IsStatic
+	{
+		get => HasFlagOrParent( GameObjectFlags.Static );
+		set => Flags = Flags.WithFlag( GameObjectFlags.Static, value );
+	}
 
 	/// <summary>
 	/// Do we or our ancestor have this flag

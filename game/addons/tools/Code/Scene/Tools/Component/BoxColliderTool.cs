@@ -8,6 +8,12 @@ public class BoxColliderTool : EditorTool<BoxCollider>
 
 	public override void OnUpdate()
 	{
+		if ( !Gizmo.Pressed.Any )
+		{
+			_componentUndoScope?.Dispose();
+			_componentUndoScope = null;
+		}
+
 		var boxCollider = GetSelectedComponent<BoxCollider>();
 		if ( boxCollider == null )
 			return;
@@ -16,7 +22,7 @@ public class BoxColliderTool : EditorTool<BoxCollider>
 
 		using ( Gizmo.Scope( "Box Collider Editor", boxCollider.WorldTransform ) )
 		{
-			if ( Gizmo.Control.BoundingBox( "Bounds", currentBox, out var newBox ) )
+			if ( Gizmo.Control.UpdateBoundingBox( "Bounds", currentBox, out var newBox ) )
 			{
 				_componentUndoScope ??= SceneEditorSession.Active.UndoScope( "Resize Box Collider" )
 					.WithComponentChanges( boxCollider ).Push();
@@ -24,12 +30,7 @@ public class BoxColliderTool : EditorTool<BoxCollider>
 				boxCollider.Center = newBox.Center;
 				boxCollider.Scale = newBox.Size;
 			}
-
-			if ( Gizmo.WasLeftMouseReleased )
-			{
-				_componentUndoScope?.Dispose();
-				_componentUndoScope = null;
-			}
+			Gizmo.Draw.BoundingBox( "Bounds", BBox.FromPositionAndSize( boxCollider.Center, boxCollider.Scale ) );
 		}
 	}
 }

@@ -1,5 +1,10 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json.Nodes;
+using Sandbox.Diagnostics;
 using Sandbox.Internal;
+using Sandbox.Mapping;
 using Sandbox.Network;
 using SceneTests;
 
@@ -11,16 +16,15 @@ using static GlobalGameNamespace;
 public class NetworkTest
 {
 	private TypeLibrary _oldTypeLibrary;
+	private Scene _oldActiveScene;
 
 	[TestInitialize]
 	public void TestInitialize()
 	{
 		_oldTypeLibrary = Game.TypeLibrary;
+		_oldActiveScene = Game.ActiveScene;
 
-		Game.TypeLibrary = new Sandbox.Internal.TypeLibrary();
-		Game.TypeLibrary.AddAssembly( typeof( PrefabFile ).Assembly, false );
-		Game.TypeLibrary.AddAssembly( typeof( ModelRenderer ).Assembly, false );
-		Game.TypeLibrary.AddAssembly( typeof( NetworkTestComponent ).Assembly, false );
+		Game.TypeLibrary = SharedTypeLibrary.EngineAndTests;
 
 		JsonUpgrader.UpdateUpgraders( Game.TypeLibrary );
 	}
@@ -29,6 +33,202 @@ public class NetworkTest
 	public void TestCleanup()
 	{
 		Game.TypeLibrary = _oldTypeLibrary;
+
+		// Applying a snapshot replaces the active scene, so the test's push scope won't restore it
+		if ( Game.ActiveScene != _oldActiveScene )
+		{
+			Game.ActiveScene?.Destroy();
+			Game.ActiveScene = _oldActiveScene;
+		}
+	}
+
+	/// <summary>
+	/// Interrupt an initial snapshot at each stage and check which callbacks the client ran.
+	/// </summary>
+	[TestMethod]
+	[DataRow( "current", 7 )]
+	[DataRow( "leaving", 0 )]
+	[DataRow( "OnDestroy", 1 )]
+	[DataRow( "receive", 2 )]
+	[DataRow( "restart", 2 )]
+	[DataRow( "cancel", 2 )]
+	[DataRow( "OnLoadingFinished", 2 )]
+	[DataRow( "AfterLoad", 3 )]
+	[DataRow( "OnStart", 4 )]
+	[DataRow( "reapply", 5 )]
+	[DataRow( "SceneLoaded", 6 )]
+	[DataRow( "OnClientInitialize", 7 )]
+	public void InitialSnapshotStartup( string scenario, int expectedStages )
+	{
+		var outgoingScene = new Scene();
+		using var scope = outgoingScene.Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.BecomeHost();
+		var obj = new GameObject();
+		var outgoing = obj.Components.Create<SnapshotStartupProbe>();
+		outgoing.SnapshotValue = true;
+		obj.NetworkSpawn( null );
+
+		var snapshot = SnapshotMsg.Create();
+		SceneNetworkSystem.Instance.GetSnapshot( null, ref snapshot );
+		peers.BecomeClient();
+		using var mainThread = Sandbox.Tasks.SyncContext.Scope( Sandbox.Tasks.SyncContext.MainThread );
+
+		var previousTitle = LoadingScreen.Title;
+		var previousInstance = IGameInstance.Current;
+		var previousSceneName = GameNetworkSystem.CurrentSceneName;
+		var wasPlaying = Game.IsPlaying;
+		string[] stages = ["OnDestroy", "receive", "AfterLoad", "OnStart", "reapply", "SceneLoaded", "OnClientInitialize"];
+		var observed = new List<string>();
+		Scene replacement = null;
+		bool loggedCancellation = false;
+
+		void OnStage( string stage )
+		{
+			observed.Add( stage );
+			if ( stage != scenario )
+				return;
+
+			Networking.Disconnect();
+			if ( stage == "OnStart" )
+				peers.BecomeHost();
+
+			if ( stage == "OnDestroy" )
+				Game.ActiveScene = replacement = new Scene();
+
+			GameNetworkSystem.CurrentSceneName = "replacement scene";
+			LoadingScreen.Title = "replacement load";
+		}
+
+		void OnLog( LogEvent entry )
+		{
+			if ( entry.Exception is OperationCanceledException )
+				loggedCancellation = true;
+		}
+
+		Logging.OnEmitted += OnLog;
+		SnapshotStartupProbe.OnStage = ( probe, stage ) =>
+		{
+			// The outgoing scene and its network copy share ids. Only the outgoing destruction starts the load.
+			if ( probe.Id == outgoing.Id && (stage != "OnDestroy" || probe == outgoing) )
+				OnStage( stage );
+		};
+		try
+		{
+			Game.IsPlaying = false;
+			if ( scenario == "OnLoadingFinished" )
+				IGameInstance.Current = new RestartOnLoadingFinished();
+
+			peers.Client.State = Connection.ChannelState.MountVPKs;
+			peers.Client.HandshakeId = Guid.NewGuid();
+			Networking.System.IsDisconnecting = scenario == "leaving";
+			var msg = new InitialSnapshotResponse { HandshakeId = peers.Client.HandshakeId, Snapshot = snapshot };
+			var loading = Networking.System.On_Handshake_Snapshot( msg, peers.Host, default );
+
+			var scene = Game.ActiveScene;
+			using var hook = scene?.AddHook( GameObjectSystem.Stage.SceneLoaded, 0, () => OnStage( "SceneLoaded" ), nameof( InitialSnapshotStartup ), "" );
+
+			if ( scenario is "restart" or "cancel" )
+				Networking.System.RestartHandshake();
+
+			if ( scenario == "cancel" )
+				scene.Enabled = false;
+
+			Sandbox.Tasks.SyncContext.RunBlocking( loading.WaitAsync( TimeSpan.FromSeconds( 5 ) ) );
+
+			CollectionAssert.AreEqual( stages[..expectedStages], observed, string.Join( ", ", observed ) );
+			Assert.AreEqual( scenario == "current", Game.IsPlaying );
+			Assert.AreEqual( scenario == "current", peers.Host.Messages.Any( x => x.Payload is ClientReady ) );
+			Assert.IsFalse( loggedCancellation );
+
+			if ( scenario == "receive" )
+				Assert.IsNull( scene.Directory.FindSystemByGuid( snapshot.GameObjectSystems.First().Id ), "A stale snapshot must not install the host's system IDs." );
+
+			if ( scenario == "OnLoadingFinished" )
+				Assert.IsTrue( peers.Host.Messages.Any( x => x.Payload is RestartHandshakeMsg ) );
+
+			if ( replacement is not null )
+				Assert.AreSame( replacement, Game.ActiveScene );
+
+			if ( stages.Contains( scenario ) )
+			{
+				Assert.AreEqual( "replacement scene", GameNetworkSystem.CurrentSceneName );
+				Assert.AreEqual( "replacement load", LoadingScreen.Title );
+			}
+		}
+		finally
+		{
+			SnapshotStartupProbe.OnStage = null;
+			IGameInstance.Current = previousInstance;
+			if ( outgoingScene.IsValid() )
+				outgoingScene.Destroy();
+
+			if ( replacement.IsValid() && replacement != Game.ActiveScene )
+				replacement.Destroy();
+
+			Logging.OnEmitted -= OnLog;
+			LoadingScreen.Title = previousTitle;
+			GameNetworkSystem.CurrentSceneName = previousSceneName;
+			Game.IsPlaying = wasPlaying;
+		}
+	}
+
+	[TestMethod]
+	public void PropertyRefreshPreservesExistingSlotsAndRegistersMissingSlots()
+	{
+		using var scope = new Scene().Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.BecomeHost();
+
+		var go = new GameObject();
+		var prop = go.Components.Create<Prop>();
+		prop.Health = 100;
+		go.NetworkSpawn();
+
+		var property = ReflectionQueryCache.SyncProperties( typeof( Prop ) ).Single( x => x.Property.Name == nameof( Prop.Health ) );
+		var slot = NetworkObject.GetPropertySlot( property.NameHash, prop.Id );
+		var table = go._net.dataTable;
+		table.Unregister( slot );
+		var existing = new NetworkTable.Entry { TargetType = typeof( float ), GetValue = () => 42f };
+		table.Register( slot, existing );
+		existing.IsDirty = false;
+
+		go._net.RegisterProperties( prop, prop.Id );
+		Assert.AreEqual( 42f, table.GetValue( slot ) );
+		Assert.IsFalse( existing.IsDirty, "Refreshing must preserve existing entry state" );
+
+		table.Unregister( slot );
+		go._net.RegisterProperties( prop, prop.Id );
+		Assert.AreEqual( 100f, table.GetValue( slot ) );
+		prop.Health = 75;
+		Assert.AreEqual( 75f, table.GetValue( slot ), "A newly registered accessor must read the live instance" );
+
+		var other = go.Components.Create<Prop>();
+		other.Health = 25;
+		go._net.RegisterProperties( other, other.Id );
+		var otherSlot = NetworkObject.GetPropertySlot( property.NameHash, other.Id );
+		Assert.AreEqual( 25f, table.GetValue( otherSlot ) );
+		Assert.AreEqual( 75f, table.GetValue( slot ), "Instances of the same type must retain separate accessors" );
+	}
+
+	[TestMethod, TestCategory( Allocations.Category )]
+	public void RegisteredPropertyRefreshDoesNotAllocate()
+	{
+		using var scope = new Scene().Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.BecomeHost();
+
+		var go = new GameObject();
+		var prop = go.Components.Create<Prop>();
+		var rigidbody = go.Components.Create<Rigidbody>();
+		go.NetworkSpawn();
+
+		Allocations.AssertSettles( "Refreshing registered GameObject, Prop and Rigidbody properties", () =>
+		{
+			go._net.RegisterProperties( go, go.Id );
+			go._net.RegisterProperties( prop, prop.Id );
+			go._net.RegisterProperties( rigidbody, rigidbody.Id );
+		} );
 	}
 
 	[TestMethod]
@@ -63,8 +263,7 @@ public class NetworkTest
 		// Create a snapshot
 		IDeltaSnapshot networkObject = go._net;
 		var state = networkObject.WriteSnapshotState();
-		var snapshot = new DeltaSnapshot();
-		snapshot.CopyFrom( networkObject, state, 2 );
+		var snapshot = SceneNetworkSystem.Instance.DeltaSnapshots.GetFullSnapshotData( state );
 
 		// Become the host
 		clientAndHost.BecomeHost();
@@ -78,7 +277,7 @@ public class NetworkTest
 		go.Transform.Local = transform;
 
 		// Now we'll process the snapshot from the client
-		using ( var reader = ByteStream.CreateReader( SerializeSnapshot( snapshot ) ) )
+		using ( var reader = ByteStream.CreateReader( snapshot ) )
 		{
 			SceneNetworkSystem.Instance.DeltaSnapshots.OnDeltaSnapshot( clientAndHost.Client, reader );
 		}
@@ -88,6 +287,52 @@ public class NetworkTest
 		Assert.AreEqual( Vector3.One, go.Transform.Local.Scale );
 	}
 
+	[TestMethod]
+	[DataRow( NetworkFlags.None )]
+	[DataRow( NetworkFlags.NoPositionSync )]
+	[DataRow( NetworkFlags.NoRotationSync )]
+	[DataRow( NetworkFlags.NoScaleSync )]
+	public void ProxyKeepsUnsyncedComponentLocal( NetworkFlags flags )
+	{
+		Assert.IsNotNull( TypeLibrary.GetType<ModelRenderer>(), "TypeLibrary hasn't been given the game assembly" );
+
+		using var scope = new Scene().Push();
+
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		clientAndHost.BecomeClient();
+
+		var go = new GameObject();
+		go.Network.Flags |= flags;
+
+		go.NetworkSpawn( clientAndHost.Host );
+		Assert.IsTrue( go.IsProxy );
+
+		var localTransform = new Transform( new Vector3( 100f, 0f, 0f ), Rotation.From( 0f, 45f, 0f ), Vector3.One * 2f );
+		var networkTransform = new Transform( new Vector3( -100f, 0f, 0f ), Rotation.From( 0f, 90f, 0f ), Vector3.One * 4f );
+
+		go.Transform.Local = localTransform;
+
+		var time = Time.NowDouble;
+		go.Transform.FromNetwork( networkTransform, false, time );
+
+		go.Transform.Update( time + Networking.InterpolationTime * 2f, time );
+
+		var expected = new Transform(
+			(flags & NetworkFlags.NoPositionSync) != 0 ? localTransform.Position : networkTransform.Position,
+			(flags & NetworkFlags.NoRotationSync) != 0 ? localTransform.Rotation : networkTransform.Rotation,
+			(flags & NetworkFlags.NoScaleSync) != 0 ? localTransform.Scale : networkTransform.Scale );
+
+		var local = go.Transform.InterpolatedLocal;
+
+		Assert.IsTrue( local.Position.AlmostEqual( expected.Position ), $"Position was {local.Position}" );
+		Assert.IsTrue( local.Rotation.Distance( expected.Rotation ) < 0.01f, $"Rotation was {local.Rotation}" );
+		Assert.IsTrue( local.Scale.AlmostEqual( expected.Scale ), $"Scale was {local.Scale}" );
+	}
+
+	/// <summary>
+	/// Action and physical key taps, aim, and mouse deltas reach the host through client ticks.
+	/// </summary>
 	[TestMethod]
 	public void NetworkedInput()
 	{
@@ -105,6 +350,16 @@ public class NetworkTest
 
 		Input.InputSettings = inputSettings;
 		Input.SetAction( "Jump", true );
+		Input.OnButton( NativeEngine.ButtonCode.KEY_K, "k", true );
+		Input.OnButton( NativeEngine.ButtonCode.KEY_K, "k", false );
+		var camera = Game.ActiveScene.CreateObject().Components.Create<CameraComponent>();
+		camera.WorldRotation = Rotation.FromYaw( 90 );
+		var movement = new Vector2( 2, 3 );
+		var wheel = new Vector2( 0.75f, -0.75f );
+		Input.AddMouseMovement( new Vector2( 3, -2 ) );
+		Input.AddMouseWheel( new Vector2( 0.25f, -1 ) );
+		Input.AddMouseMovement( new Vector2( -1, 5 ) );
+		Input.AddMouseWheel( new Vector2( 0.5f, 0.25f ) );
 
 		// Send a client tick - this will build a user command as well
 		Game.ActiveScene.SendClientTick( SceneNetworkSystem.Instance );
@@ -123,11 +378,20 @@ public class NetworkTest
 
 		Assert.AreEqual( true, clientAndHost.Client.Pressed( "Jump" ) );
 		Assert.AreEqual( true, clientAndHost.Client.Down( "Jump" ) );
+		Assert.IsTrue( clientAndHost.Client.KeyPressed( "k" ) );
+		Assert.IsTrue( clientAndHost.Client.KeyDown( "k" ) );
+		Assert.AreEqual( camera.WorldRotation.Angles(), clientAndHost.Client.AimAngles );
+		Assert.AreEqual( movement, clientAndHost.Client.MouseDelta );
+		Assert.AreEqual( wheel, clientAndHost.Client.MouseWheel );
 
 		// Become the client
 		clientAndHost.BecomeClient();
 
 		Input.ClearActions();
+		camera.Enabled = false;
+		Input.AddMouseMovement( -movement );
+		Input.AddMouseWheel( -wheel );
+		Assert.AreEqual( camera.WorldRotation.Angles(), Connection.Local.AimAngles );
 
 		// Send a client tick - this will build a user command as well
 		Game.ActiveScene.SendClientTick( SceneNetworkSystem.Instance );
@@ -146,6 +410,11 @@ public class NetworkTest
 
 		Assert.AreEqual( true, clientAndHost.Client.Released( "Jump" ) );
 		Assert.AreEqual( false, clientAndHost.Client.Down( "Jump" ) );
+		Assert.IsTrue( clientAndHost.Client.KeyReleased( "k" ) );
+		Assert.IsFalse( clientAndHost.Client.KeyDown( "k" ) );
+		Assert.IsNull( clientAndHost.Client.AimAngles );
+		Assert.AreEqual( -movement, clientAndHost.Client.MouseDelta );
+		Assert.AreEqual( -wheel, clientAndHost.Client.MouseWheel );
 
 		// Let's test wrap-aware command number processing
 		var userCommand = new UserCommand( uint.MaxValue );
@@ -172,6 +441,8 @@ public class NetworkTest
 		} );
 
 		Assert.AreEqual( false, clientAndHost.Client.Pressed( "Forward" ) );
+		Assert.AreEqual( Vector2.Zero, clientAndHost.Client.MouseDelta );
+		Assert.AreEqual( Vector2.Zero, clientAndHost.Client.MouseWheel );
 		Assert.AreEqual( true, clientAndHost.Client.Pressed( "Jump" ) );
 		Assert.AreEqual( true, clientAndHost.Client.Down( "Jump" ) );
 
@@ -183,6 +454,84 @@ public class NetworkTest
 
 		// Don't leak pressed input state into later tests
 		Input.ClearActions();
+	}
+
+	/// <summary>
+	/// Controller axis movement and release travel through the normal client tick.
+	/// </summary>
+	[TestMethod]
+	public void NetworkedAnalogInput()
+	{
+		using var scope = new Scene().Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		var scene = Game.ActiveScene;
+		var suppressed = Input.Suppressed;
+		var usingController = Input.UsingController;
+		var controllers = Controller.All.ToArray();
+
+		try
+		{
+			Input.Suppressed = false;
+			Controller.All.Clear();
+			var controller = new Controller( 4096 );
+			controller.SetAxis( GameControllerAxis.LeftX, -16384 );
+			Controller.All.Add( controller );
+			Input.UsingController = true;
+
+			peers.BecomeClient();
+			var expectedAxis = Connection.Local.GetAnalog( InputAnalog.LeftStickX );
+			Assert.IsTrue( expectedAxis < -0.4f );
+			scene.SendClientTick( SceneNetworkSystem.Instance );
+			peers.BecomeHost();
+			peers.Host.ProcessMessages( InternalMessageType.ClientTick, bs => Networking.System.OnReceiveClientTick( bs, peers.Client ) );
+			peers.Host.Messages.Clear();
+			peers.Client.Messages.Clear();
+
+			Assert.AreEqual( expectedAxis, peers.Client.GetAnalog( InputAnalog.LeftStickX ), 0.00004f );
+
+			// Return the axis to neutral.
+			peers.BecomeClient();
+			controller.SetAxis( GameControllerAxis.LeftX, 0 );
+			scene.SendClientTick( SceneNetworkSystem.Instance );
+			peers.BecomeHost();
+			peers.Host.ProcessMessages( InternalMessageType.ClientTick, bs => Networking.System.OnReceiveClientTick( bs, peers.Client ) );
+			Assert.AreEqual( 0f, peers.Client.GetAnalog( InputAnalog.LeftStickX ) );
+		}
+		finally
+		{
+			Controller.All.Clear();
+			Controller.All.UnionWith( controllers );
+			Input.UsingController = usingController;
+			Input.Suppressed = suppressed;
+			scene.Destroy();
+		}
+	}
+
+	[TestMethod]
+	public void MalformedClientTickIsDroppedAndDoesNotThrow()
+	{
+		Assert.IsNotNull( TypeLibrary.GetType<ModelRenderer>(), "TypeLibrary hasn't been given the game assembly" );
+
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		// Only the host receives client ticks.
+		clientAndHost.BecomeHost();
+
+		// Malformed ClientTick: the count claims 4 origins (48 bytes) but only 1 (12 bytes) follows.
+		// The receiver must drop it, not read past the buffer and throw.
+		var write = ByteStream.Create( 64 );
+		write.Write( (char)4 );
+		write.Write( 1.0f ); write.Write( 2.0f ); write.Write( 3.0f ); // only one origin of data
+		using var reader = ByteStream.CreateReader( write.ToArray() );
+		write.Dispose();
+
+		// Must not throw.
+		Networking.System.OnReceiveClientTick( reader, clientAndHost.Client );
+
+		// Dropped: visibility origins left untouched, not allocated from the bogus count.
+		Assert.AreEqual( 0, clientAndHost.Client.VisibilityOrigins.Length,
+			"Malformed ClientTick should have been dropped without touching VisibilityOrigins" );
 	}
 
 	[TestMethod]
@@ -229,6 +578,45 @@ public class NetworkTest
 		Assert.AreEqual( 1, comp1.SyncInt );
 		Assert.AreEqual( 2, comp2.SyncInt );
 		Assert.AreEqual( 3, comp3.SyncInt );
+	}
+
+	[TestMethod]
+	public void ObsoleteQueryFlagStillPollsProperty()
+	{
+		using var scope = new Scene().Push();
+		var go = new GameObject();
+		var component = go.Components.Create<QueryPropertyComponent>();
+		go.NetworkSpawn();
+
+		var table = go._net.dataTable;
+		var property = Game.TypeLibrary.GetType<QueryPropertyComponent>().GetProperty( nameof( QueryPropertyComponent.SyncInt ) );
+		var slot = NetworkObject.GetPropertySlot( property.Identity, component.Id );
+		Assert.IsTrue( table.IsRegistered( slot ) );
+
+		var data = ByteStream.Create( 32 );
+		try
+		{
+			table.WriteChanged( ref data );
+			Assert.IsFalse( table.HasAnyChanges );
+
+			component.Value = 2;
+			component.GetterCalls = 0;
+			table.QueryValues();
+			Assert.IsTrue( component.GetterCalls > 0 );
+			Assert.IsTrue( table.HasAnyChanges, "Existing Query properties must still synchronize backing value changes." );
+
+			data.Position = 0;
+			table.WriteChanged( ref data );
+			Assert.IsFalse( table.HasAnyChanges );
+
+			table.SetValue( slot, 3 );
+			Assert.AreEqual( 3, component.Value );
+			Assert.IsTrue( table.HasAnyChanges, "Explicit property updates must still synchronize." );
+		}
+		finally
+		{
+			data.Dispose();
+		}
 	}
 
 	[TestMethod]
@@ -459,8 +847,7 @@ public class NetworkTest
 
 		// client2 now owns it, let's have it record a snapshot in this state
 		var state = networkObject.WriteSnapshotState();
-		var snapshot = new DeltaSnapshot();
-		snapshot.CopyFrom( networkObject, state, 2 );
+		var snapshot = SceneNetworkSystem.Instance.DeltaSnapshots.GetFullSnapshotData( state );
 
 		// Become client1 again
 		Connection.Local = client1;
@@ -476,31 +863,13 @@ public class NetworkTest
 		go.Network.AssignOwnership( client2 );
 
 		// Now we'll process that old snapshot from client2
-		using ( var reader = ByteStream.CreateReader( SerializeSnapshot( snapshot ) ) )
+		using ( var reader = ByteStream.CreateReader( snapshot ) )
 		{
 			sceneSystem.DeltaSnapshots.OnDeltaSnapshot( client2, reader );
 		}
 
 		// These should be equal, because the old snapshot did NOT apply
 		Assert.AreEqual( new Vector3( 0f, 0f, 100f ), go.WorldPosition );
-	}
-
-	byte[] SerializeSnapshot( DeltaSnapshot snapshot )
-	{
-		using var writer = new ByteStream( DeltaSnapshotCluster.MaxSize * 4 );
-
-		writer.Write( snapshot.ObjectId );
-		writer.Write( snapshot.Version );
-		writer.Write( snapshot.SnapshotId );
-		writer.Write( (ushort)snapshot.Entries.Count );
-
-		foreach ( var entry in snapshot.Entries )
-		{
-			writer.Write( entry.Slot );
-			writer.WriteArray( entry.Value );
-		}
-
-		return writer.ToArray();
 	}
 
 	[TestMethod]
@@ -627,8 +996,813 @@ public class NetworkTest
 		scene.Destroy();
 	}
 
+	[TestMethod]
+	public void FromHostPropertyNotOverwrittenByRefresh()
+	{
+		var scene = new Scene();
+		using var scope = scene.Push();
+
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		clientAndHost.BecomeHost();
+
+		var go = new GameObject();
+		go.Parent = scene;
+
+		var comp = go.Components.Create<FromHostPropertyComponent>();
+		go.NetworkSpawn( clientAndHost.Client );
+
+		Assert.AreEqual( 1, comp.FromHostInt );
+
+		comp.FromHostInt = 2;
+		Assert.AreEqual( 2, comp.FromHostInt );
+
+		var refreshMsg = go._net.GetRefreshMessage();
+		var rootJson = JsonNode.Parse( refreshMsg.JsonData ).AsObject();
+
+		if ( rootJson[GameObject.JsonKeys.Components] is JsonArray components )
+		{
+			foreach ( var node in components )
+			{
+				if ( node is not JsonObject componentJson )
+					continue;
+
+				if ( componentJson.TryGetPropertyValue( Component.JsonKeys.Id, out var idNode )
+					&& idNode.GetValue<Guid>() == comp.Id )
+				{
+					componentJson[nameof( FromHostPropertyComponent.FromHostInt )] = 3;
+					break;
+				}
+			}
+		}
+
+		refreshMsg.JsonData = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes( rootJson );
+
+		go._net.OnRefreshMessage( clientAndHost.Client, refreshMsg );
+
+		Assert.AreEqual( 2, comp.FromHostInt, "FromHost property should not be overwritten by network refresh on the host" );
+	}
+
+	[TestMethod]
+	public void FromHostPropertyNotOverwrittenByOwnerTable()
+	{
+		var scene = new Scene();
+		using var scope = scene.Push();
+
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		clientAndHost.BecomeHost();
+
+		var go = new GameObject();
+		go.Parent = scene;
+
+		var fromHost = go.Components.Create<FromHostPropertyComponent>();
+		var regular = go.Components.Create<RegularPropertyComponent>();
+		go.NetworkSpawn( clientAndHost.Client );
+
+		fromHost.FromHostInt = 3;
+		regular.RegularInt = 3;
+		var table = ByteStream.Create( 256 );
+		go._net.dataTable.WriteAll( ref table );
+		var tableData = table.ToArray();
+		table.Dispose();
+		fromHost.FromHostInt = 2;
+		regular.RegularInt = 2;
+
+		go._net.OnNetworkTableMessage( new ObjectNetworkTableMsg { Guid = go.Id, TableData = tableData }, clientAndHost.Client );
+
+		Assert.AreEqual( 2, fromHost.FromHostInt, "The owner must not write a FromHost property" );
+		Assert.AreEqual( 3, regular.RegularInt, "The owner still writes the properties it controls" );
+	}
+
+	[TestMethod]
+	public void RegularPropertyOverwrittenByRefresh()
+	{
+		var scene = new Scene();
+		using var scope = scene.Push();
+
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		clientAndHost.BecomeHost();
+
+		var go = new GameObject();
+		go.Parent = scene;
+
+		var comp = go.Components.Create<RegularPropertyComponent>();
+		go.NetworkSpawn( clientAndHost.Client );
+
+		Assert.AreEqual( 1, comp.RegularInt );
+
+		comp.RegularInt = 2;
+		Assert.AreEqual( 2, comp.RegularInt );
+
+		var refreshMsg = go._net.GetRefreshMessage();
+		var rootJson = JsonNode.Parse( refreshMsg.JsonData ).AsObject();
+
+		if ( rootJson[GameObject.JsonKeys.Components] is JsonArray components )
+		{
+			foreach ( var node in components )
+			{
+				if ( node is not JsonObject componentJson )
+					continue;
+
+				if ( componentJson.TryGetPropertyValue( Component.JsonKeys.Id, out var idNode )
+					&& idNode.GetValue<Guid>() == comp.Id )
+				{
+					componentJson[nameof( RegularPropertyComponent.RegularInt )] = 3;
+					break;
+				}
+			}
+		}
+
+		refreshMsg.JsonData = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes( rootJson );
+
+		go._net.OnRefreshMessage( clientAndHost.Client, refreshMsg );
+
+		Assert.AreEqual( 3, comp.RegularInt, "Regular property should be overwritten by network refresh on the host" );
+	}
+
+	[TestMethod]
+	[DataRow( false, DisplayName = "Sent from Server" )]
+	[DataRow( true, DisplayName = "Sent from Client" )]
+	public void DontDeserializeScriptFromClient( bool sentFromClient )
+	{
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		var senderScene = new Scene();
+		var receiverScene = new Scene();
+
+		var sender = sentFromClient ? clientAndHost.Client : clientAndHost.Host;
+		var receiver = sentFromClient ? clientAndHost.Host : clientAndHost.Client;
+
+		//
+		// SENDER
+		//
+
+		using ( senderScene.Push() )
+		{
+			clientAndHost.Become( sender );
+
+			var go = new GameObject( "Button" );
+			var btn = go.AddComponent<Button>();
+
+			btn.OnTurnedOn = new Doo
+			{
+				Body =
+				[
+					new Doo.InvokeBlock
+					{
+						InvokeType = Doo.InvokeType.Static,
+						Member = "Sandbox.Doo+Methods.LogInfo",
+						Arguments =
+						[
+							new Doo.LiteralExpression { LiteralValue = "Hello, World!" }
+						]
+					}
+				]
+			};
+
+			go.NetworkSpawn();
+			btn.TurnOn();
+		}
+
+		//
+		// RECEIVER
+		//
+
+		using ( receiverScene.Push() )
+		{
+			Assert.IsNull( receiverScene.GetComponentInChildren<Button>() );
+
+			clientAndHost.Become( receiver );
+			clientAndHost.ProcessMessages();
+
+			var btn = receiverScene.GetComponentInChildren<Button>();
+
+			Assert.IsNotNull( btn );
+			Assert.AreEqual( sentFromClient, btn.OnTurnedOn is null );
+		}
+	}
+
+	/// <summary>
+	/// A cancelled scene change is a load failure while its network session is live.
+	/// During or after disconnect it should finish quietly, even if another session is current.
+	/// </summary>
+	[TestMethod]
+	[DataRow( false, false, DisplayName = "Active session" )]
+	[DataRow( true, false, DisplayName = "Shutting down" )]
+	[DataRow( false, true, DisplayName = "Disconnected and replaced" )]
+	public void SceneChangeSnapshotCancellation( bool disconnecting, bool replaced )
+	{
+		using var scope = new Scene().Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.BecomeClient();
+
+		using var mainThread = Sandbox.Tasks.SyncContext.Scope( Sandbox.Tasks.SyncContext.MainThread );
+		var previousTasks = LoadingScreen.Tasks.ToList();
+		using var restoreTasks = new Sandbox.Utility.DisposeAction( () => LoadingScreen.UpdateLoadingTasks( previousTasks ) );
+
+		var msg = new LoadSceneSnapshotMsg { Snapshot = SnapshotMsg.Create() };
+		var handling = SceneNetworkSystem.Instance.OnLoadSceneSnapshotMsg( msg, peers.Host, default );
+
+		// Keep WaitForLoading inside WhenAny until we cancel the scene's task source.
+		var scene = Game.ActiveScene;
+		scene.AddLoadingTask( new LoadingContext { Task = new TaskCompletionSource().Task } );
+		Sandbox.Tasks.SyncContext.MainThread.ProcessQueue();
+		Assert.IsFalse( handling.IsCompleted );
+
+		using var disconnect = disconnecting ? Networking.DisconnectScope() : null;
+		if ( replaced )
+		{
+			Networking.Disconnect();
+			peers.BecomeHost();
+		}
+
+		scene.Enabled = false;
+		Sandbox.Tasks.SyncContext.RunBlocking( handling.WaitAsync( TimeSpan.FromSeconds( 5 ) ) );
+
+		var expected = disconnecting || replaced ? TaskStatus.RanToCompletion : TaskStatus.Canceled;
+		Assert.AreEqual( expected, handling.Status );
+		Assert.IsFalse( peers.Host.Messages.Any( x => x.Payload is SceneLoadedMsg ) );
+	}
+
+	[TestMethod]
+	public async Task NetworkedMeshSurvivesLateJoinSnapshot()
+	{
+		Assert.IsNotNull( TypeLibrary.GetType<MeshComponent>(), "TypeLibrary hasn't been given the game assembly" );
+
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		clientAndHost.BecomeHost();
+
+		var block = new GameObject();
+		var meshComponent = block.Components.Create<MeshComponent>();
+
+		var mesh = new PolygonMesh();
+		var a = mesh.AddVertex( new Vector3( 0, 0, 0 ) );
+		var b = mesh.AddVertex( new Vector3( 64, 0, 0 ) );
+		var c = mesh.AddVertex( new Vector3( 64, 64, 0 ) );
+		var d = mesh.AddVertex( new Vector3( 0, 64, 0 ) );
+		mesh.AddFace( a, b, c, d );
+		meshComponent.Mesh = mesh;
+
+		var expectedFaces = mesh.FaceHandles.Count();
+		Assert.AreNotEqual( 0, expectedFaces, "Test mesh should have geometry to begin with" );
+
+		block.NetworkSpawn();
+
+		// Build the snapshot a late-joining client would receive.
+		var snapshot = new SnapshotMsg { GameObjectSystems = [], NetworkObjects = new List<object>() };
+		SceneNetworkSystem.Instance.GetSnapshot( default, ref snapshot );
+
+		// The mesh geometry rides in the object's own blob buffer - the exact data the client dropped.
+		var createMsg = snapshot.NetworkObjects.OfType<ObjectCreateMsg>().Single( x => x.Guid == block.Id );
+		Assert.IsNotNull( createMsg.BlobData, "Mesh blob data should be in the create message" );
+
+		// Client applies the snapshot into a fresh scene, like a late-joiner.
+		clientAndHost.BecomeClient();
+		await SceneNetworkSystem.Instance.SetSnapshotAsync( snapshot );
+
+		var clientMesh = Game.ActiveScene.GetAllComponents<MeshComponent>().FirstOrDefault();
+		Assert.IsNotNull( clientMesh, "MeshComponent missing on client" );
+		Assert.IsNotNull( clientMesh.Mesh, "Mesh data missing on client" );
+		Assert.AreEqual( expectedFaces, clientMesh.Mesh.FaceHandles.Count(), "Mesh geometry did not survive the snapshot" );
+	}
+
+	private static PolygonMesh CreateQuadMesh()
+	{
+		var mesh = new PolygonMesh();
+		var a = mesh.AddVertex( new Vector3( 0, 0, 0 ) );
+		var b = mesh.AddVertex( new Vector3( 64, 0, 0 ) );
+		var c = mesh.AddVertex( new Vector3( 64, 64, 0 ) );
+		var d = mesh.AddVertex( new Vector3( 0, 64, 0 ) );
+		mesh.AddFace( a, b, c, d );
+		return mesh;
+	}
+
+	private static void AssertReceivedMesh( Scene receiverScene, Guid id )
+	{
+		var go = receiverScene.Directory.FindByGuid( id );
+		Assert.IsTrue( go.IsValid(), "Mesh object missing on receiver" );
+
+		var meshComponent = go.GetComponent<MeshComponent>();
+		Assert.IsNotNull( meshComponent, "MeshComponent missing on receiver" );
+		Assert.IsNotNull( meshComponent.Mesh, "Mesh data missing on receiver" );
+		Assert.AreEqual( 1, meshComponent.Mesh.FaceHandles.Count(), "Mesh geometry did not survive" );
+	}
+
+	/// <summary>
+	/// A single networked object spawned while a client is connected goes through ObjectCreateMsg.
+	/// Its blob-backed properties are read when the callback batch flushes, so the blob data has to
+	/// still be loaded at that point.
+	/// </summary>
+	[TestMethod]
+	public void NetworkedMeshSurvivesSpawnToConnectedClient()
+	{
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		var senderScene = new Scene();
+		var receiverScene = new Scene();
+
+		Guid id;
+
+		using ( senderScene.Push() )
+		{
+			clientAndHost.BecomeHost();
+
+			var go = new GameObject( "Floor" );
+			go.Components.Create<MeshComponent>().Mesh = CreateQuadMesh();
+			go.NetworkSpawn();
+
+			id = go.Id;
+		}
+
+		using ( receiverScene.Push() )
+		{
+			clientAndHost.BecomeClient();
+			clientAndHost.ProcessMessages();
+
+			AssertReceivedMesh( receiverScene, id );
+		}
+	}
+
+	/// <summary>
+	/// Spawning an object with networked children sends an ObjectCreateBatchMsg instead.
+	/// </summary>
+	[TestMethod]
+	public void NetworkedMeshSurvivesBatchedSpawnToConnectedClient()
+	{
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		var senderScene = new Scene();
+		var receiverScene = new Scene();
+
+		Guid floorId;
+		Guid barrelId;
+
+		using ( senderScene.Push() )
+		{
+			clientAndHost.BecomeHost();
+
+			var root = new GameObject( "Root" );
+
+			var floor = new GameObject( root, true, "Floor" );
+			floor.Components.Create<MeshComponent>().Mesh = CreateQuadMesh();
+
+			var barrel = new GameObject( root, true, "Barrel" );
+			barrel.NetworkMode = NetworkMode.Object;
+
+			root.NetworkSpawn();
+
+			floorId = floor.Id;
+			barrelId = barrel.Id;
+		}
+
+		using ( receiverScene.Push() )
+		{
+			clientAndHost.BecomeClient();
+			clientAndHost.ProcessMessages();
+
+			Assert.IsTrue( receiverScene.Directory.FindByGuid( barrelId ).IsValid(), "Networked child missing on receiver" );
+			AssertReceivedMesh( receiverScene, floorId );
+		}
+	}
+
+	[TestMethod]
+	[DataRow( false )]
+	[DataRow( true )]
+	public void FlaggedPendingSpawnKeepsItsMode( bool hasRecipient )
+	{
+		var scene = new Scene();
+		using var scope = scene.Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.BecomeHost();
+		peers.Client.State = hasRecipient ? Connection.ChannelState.Connected : Connection.ChannelState.MountVPKs;
+		Assert.AreEqual( hasRecipient, SceneNetworkSystem.Instance.HasBroadcastRecipients() );
+
+		var go = new GameObject( "Temporarily local" );
+		using ( scene.BatchGroup() )
+		{
+			Assert.IsTrue( go.NetworkSpawn() );
+			go.Flags |= GameObjectFlags.NotNetworked;
+		}
+
+		var creates = new List<object>();
+		scene.SerializeNetworkObjects( peers.Client, creates );
+		Assert.IsFalse( creates.OfType<ObjectCreateMsg>().Any( x => x.Guid == go.Id ) );
+		Assert.AreEqual( NetworkMode.Snapshot, go.NetworkMode );
+		Assert.IsFalse( go.Network.Active );
+		Assert.IsFalse( go.NetworkSpawn() );
+
+		go.Flags &= ~GameObjectFlags.NotNetworked;
+		Assert.IsTrue( go.NetworkSpawn() );
+		scene.SerializeNetworkObjects( peers.Client, creates );
+		Assert.IsTrue( creates.OfType<ObjectCreateMsg>().Any( x => x.Guid == go.Id ) );
+	}
+
+	[TestMethod]
+	public void FlaggedParentOmitsItsPendingNetworkChild()
+	{
+		using var peers = new ClientAndHost( TypeLibrary );
+		var senderScene = new Scene();
+		var receiverScene = new Scene();
+		Guid parentId, childId, survivorId;
+		using ( senderScene.Push() )
+		{
+			peers.BecomeHost();
+			var parent = new GameObject( "Temporarily local parent" ) { WorldPosition = new Vector3( 100, 200, 300 ) };
+			var child = new GameObject( parent, true, "Network child" ) { LocalPosition = new Vector3( 10, 20, 30 ), NetworkMode = NetworkMode.Object };
+			var survivor = new GameObject( "Unrelated network object" );
+			using ( senderScene.BatchGroup() )
+			{
+				Assert.IsTrue( parent.NetworkSpawn() );
+				Assert.IsTrue( survivor.NetworkSpawn() );
+				parent.Flags |= GameObjectFlags.NotNetworked;
+			}
+			parentId = parent.Id;
+			childId = child.Id;
+			survivorId = survivor.Id;
+		}
+
+		using ( receiverScene.Push() )
+		{
+			peers.BecomeClient();
+			peers.ProcessMessages();
+			Assert.IsTrue( receiverScene.Directory.FindByGuid( survivorId ).IsValid() );
+			Assert.IsFalse( receiverScene.Directory.FindByGuid( parentId ).IsValid() );
+			Assert.IsFalse( receiverScene.Directory.FindByGuid( childId ).IsValid() );
+		}
+	}
+
+	[TestMethod]
+	public void InitialSnapshotOmitsAnExistingNetworkRootFlaggedLocal()
+	{
+		var scene = new Scene();
+		using var scope = scene.Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.BecomeHost();
+		var go = new GameObject( "Network root" );
+		Assert.IsTrue( go.NetworkSpawn() );
+		go.Flags |= GameObjectFlags.NotNetworked;
+
+		var creates = new List<object>();
+		scene.SerializeNetworkObjects( peers.Client, creates );
+		Assert.IsFalse( creates.OfType<ObjectCreateMsg>().Any( x => x.Guid == go.Id ) );
+		Assert.IsTrue( go.Network.Active );
+
+		go.Flags &= ~GameObjectFlags.NotNetworked;
+		scene.SerializeNetworkObjects( peers.Client, creates );
+		Assert.IsTrue( creates.OfType<ObjectCreateMsg>().Any( x => x.Guid == go.Id ) );
+	}
+
+	/// <summary>
+	/// Refreshing a single descendant sends an ObjectRefreshDescendantMsg, which deserializes the same way.
+	/// </summary>
+	[TestMethod]
+	public void NetworkedMeshSurvivesDescendantRefresh()
+	{
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+
+		var senderScene = new Scene();
+		var receiverScene = new Scene();
+
+		Guid floorId;
+
+		using ( senderScene.Push() )
+		{
+			clientAndHost.BecomeHost();
+
+			var root = new GameObject( "Root" );
+			root.NetworkSpawn();
+
+			var floor = new GameObject( root, true, "Floor" );
+			floor.Components.Create<MeshComponent>().Mesh = CreateQuadMesh();
+			root.Network.Refresh( floor );
+
+			floorId = floor.Id;
+		}
+
+		using ( receiverScene.Push() )
+		{
+			clientAndHost.BecomeClient();
+			clientAndHost.ProcessMessages();
+
+			AssertReceivedMesh( receiverScene, floorId );
+		}
+	}
+
+	[TestMethod]
+	[DataRow( false, false, false, DisplayName = "Cullable + hidden -> excluded" )]
+	[DataRow( false, true, true, DisplayName = "Cullable + visible -> included" )]
+	[DataRow( true, false, true, DisplayName = "AlwaysTransmit -> included when hidden" )]
+	public void JoinSnapshotFiltersByVisibility( bool alwaysTransmit, bool visible, bool included )
+	{
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+		clientAndHost.BecomeHost();
+
+		var go = SpawnNetworked( visible );
+		go.Network.AlwaysTransmit = alwaysTransmit;
+
+		var collection = new List<object>();
+		Game.ActiveScene.SerializeNetworkObjects( clientAndHost.Client, collection );
+
+		Assert.AreEqual( included, collection.OfType<ObjectCreateMsg>().Any( m => m.Guid == go.Id ) );
+	}
+
+	[TestMethod]
+	public void JoinSnapshotIncludesNetworkedAncestorsOfIncludedObject()
+	{
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+		clientAndHost.BecomeHost();
+
+		// A cullable parent the joining client can't see, with a child it can. The parent must still
+		// ride along in the snapshot, otherwise the child resolves a null parent and gets reparented
+		// to the scene root on the client.
+		var parent = SpawnNetworked( visible: false );
+		var child = SpawnNetworked( visible: true );
+		child.SetParent( parent );
+
+		var collection = new List<object>();
+		Game.ActiveScene.SerializeNetworkObjects( clientAndHost.Client, collection );
+
+		var guids = collection.OfType<ObjectCreateMsg>().Select( m => m.Guid ).ToList();
+
+		Assert.IsTrue( guids.Contains( child.Id ), "Visible child should be included" );
+		Assert.IsTrue( guids.Contains( parent.Id ), "Hidden parent must be pulled in so the child can resolve it" );
+		// The parent's create message carries the child's real parent id.
+		var childMsg = collection.OfType<ObjectCreateMsg>().Single( m => m.Guid == child.Id );
+		Assert.AreEqual( parent.Id, childMsg.Parent, "Child create message should reference the real parent" );
+	}
+
+	[TestMethod]
+	public void JoinSnapshotDoesNotDuplicateSharedAncestors()
+	{
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+		clientAndHost.BecomeHost();
+
+		// One hidden parent, two visible children - the parent must appear exactly once.
+		var parent = SpawnNetworked( visible: false );
+		var childA = SpawnNetworked( visible: true );
+		var childB = SpawnNetworked( visible: true );
+		childA.SetParent( parent );
+		childB.SetParent( parent );
+
+		var collection = new List<object>();
+		Game.ActiveScene.SerializeNetworkObjects( clientAndHost.Client, collection );
+
+		var parentCount = collection.OfType<ObjectCreateMsg>().Count( m => m.Guid == parent.Id );
+		Assert.AreEqual( 1, parentCount, "Shared ancestor should be emitted exactly once" );
+	}
+
+	[TestMethod]
+	public void EnsureCreateMessageSentIsIdempotent()
+	{
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+		clientAndHost.BecomeHost();
+
+		// Suppress the spawn broadcast so the client isn't already marked as having the create.
+		NetworkObject net;
+		using ( SceneNetworkSystem.SuppressSpawnMessages() )
+			net = SpawnNetworked( visible: false )._net;
+
+		net.EnsureCreateMessageSent( clientAndHost.Client );
+		net.EnsureCreateMessageSent( clientAndHost.Client );
+
+		Assert.AreEqual( 1, CreateMsgCount( clientAndHost.Client ) );
+	}
+
+	[TestMethod]
+	public void EnsureCreateMessageSentSkipsDestroyedObject()
+	{
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+		clientAndHost.BecomeHost();
+
+		NetworkObject net;
+		GameObject go;
+		using ( SceneNetworkSystem.SuppressSpawnMessages() )
+		{
+			go = SpawnNetworked( visible: false );
+			net = go._net;
+		}
+
+		go.DestroyImmediate();
+		net.EnsureCreateMessageSent( clientAndHost.Client );
+
+		Assert.AreEqual( 0, CreateMsgCount( clientAndHost.Client ) );
+	}
+
+	[TestMethod]
+	public void EnsureCreateMessageSentOnlyEmitsFromHost()
+	{
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+		clientAndHost.BecomeClient();
+
+		NetworkObject net;
+		using ( SceneNetworkSystem.SuppressSpawnMessages() )
+			net = SpawnNetworked( visible: false )._net;
+
+		net.EnsureCreateMessageSent( clientAndHost.Host );
+
+		Assert.AreEqual( 0, CreateMsgCount( clientAndHost.Host ),
+			"A non-host machine must not emit an ObjectCreateMsg via EnsureCreateMessageSent" );
+	}
+
+	[TestMethod]
+	public void SerializeNetworkObjectsMarksCreateMessageSent()
+	{
+		using var scope = new Scene().Push();
+		using var clientAndHost = new ClientAndHost( TypeLibrary );
+		clientAndHost.BecomeHost();
+
+		GameObject go;
+		using ( SceneNetworkSystem.SuppressSpawnMessages() )
+			go = SpawnNetworked( visible: true );
+
+		var collection = new List<object>();
+		Game.ActiveScene.SerializeNetworkObjects( clientAndHost.Client, collection );
+
+		Assert.IsTrue( collection.OfType<ObjectCreateMsg>().Any( m => m.Guid == go.Id ),
+			"Object should have been serialized into the snapshot" );
+
+		go._net.EnsureCreateMessageSent( clientAndHost.Client );
+
+		Assert.AreEqual( 0, CreateMsgCount( clientAndHost.Client ) );
+	}
+
+	[TestMethod]
+	[DataRow( true )]
+	[DataRow( false )]
+	public void BroadcastRecipientCheckMatchesDelivery( bool host )
+	{
+		using var scope = new Scene().Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.Become( host ? peers.Host : peers.Client );
+		var remote = host ? peers.Client : peers.Host;
+
+		foreach ( var state in Enum.GetValues<Connection.ChannelState>() )
+		{
+			remote.State = state;
+			foreach ( var filter in new Connection.Filter?[]
+			{
+				null,
+				new( Connection.Filter.FilterType.Include, new[] { remote } ),
+				new( Connection.Filter.FilterType.Exclude, new[] { remote } ),
+				new( Connection.Filter.FilterType.Include, new[] { Connection.Local } )
+			} )
+			{
+				Assert.AreEqual(
+					Networking.System.GetFilteredConnections( filter: filter ).Any(),
+					Networking.System.HasBroadcastRecipients( filter: filter ),
+					$"Recipient check differs for {state}, host={host}" );
+			}
+		}
+	}
+
+	[TestMethod]
+	public void UnsentSpawnsAndRefreshesAreCapturedForLateJoiners()
+	{
+		using var scope = new Scene().Push();
+		using var peers = new ClientAndHost( TypeLibrary );
+		peers.BecomeHost();
+		peers.Client.State = Connection.ChannelState.Snapshot - 1;
+		peers.Client.Messages.Clear();
+
+		var go = new GameObject();
+		var component = go.Components.Create<SerializationProbe>();
+		component.Value = 10;
+		go.NetworkSpawn();
+		Assert.IsTrue( go.IsNetworkRoot );
+		Assert.AreEqual( 0, component.Reads, "No recipient needs a serialized spawn" );
+
+		component.Value = 20;
+		go.Network.Refresh( component );
+		var child = new GameObject( go );
+		child.Name = "added while alone";
+		go.Network.Refresh( child );
+		go.Network.Refresh();
+		Assert.AreEqual( 0, component.Reads, "No recipient needs a serialized refresh" );
+		Assert.AreEqual( 0, peers.Client.Messages.Count );
+
+		peers.Client.State = Connection.ChannelState.Connected;
+		var snapshot = new List<object>();
+		Game.ActiveScene.SerializeNetworkObjects( peers.Client, snapshot );
+		var create = snapshot.OfType<ObjectCreateMsg>().Single( x => x.Guid == go.Id );
+		Assert.IsTrue( component.Reads > 0 );
+		var json = JsonNode.Parse( create.JsonData );
+		Assert.AreEqual( 20, json["Components"][0][nameof( SerializationProbe.Value )].GetValue<int>() );
+		Assert.AreEqual( "added while alone", json["Children"][0]["Name"].GetValue<string>() );
+
+		peers.Client.Messages.Clear();
+		go.Network.Refresh( component );
+		Assert.IsTrue( peers.Client.Messages.Any( x => x.Payload is ObjectRefreshComponentMsg ) );
+	}
+
+	private sealed class RestartOnLoadingFinished() : GameInstance( "test.game", default ), IGameInstance
+	{
+		void IGameInstance.OnLoadingFinished() => Networking.System.RestartHandshake();
+	}
+
+	private sealed class SnapshotStartupProbe : Component, ISceneLoadingEvents, ISceneStartup
+	{
+		internal static Action<SnapshotStartupProbe, string> OnStage;
+		private bool _snapshotValue;
+
+		/// <summary>
+		/// The host's value is restored after OnStart overwrites it on the client.
+		/// </summary>
+		[Sync]
+		public bool SnapshotValue
+		{
+			get => _snapshotValue;
+			set
+			{
+				_snapshotValue = value;
+				OnStage?.Invoke( this, StartCalled ? "reapply" : "receive" );
+			}
+		}
+
+		protected override void OnDestroy() => OnStage?.Invoke( this, nameof( OnDestroy ) );
+
+		protected override void OnStart()
+		{
+			_snapshotValue = false;
+			OnStage?.Invoke( this, nameof( OnStart ) );
+		}
+
+		void ISceneLoadingEvents.AfterLoad( Scene scene ) => OnStage?.Invoke( this, nameof( ISceneLoadingEvents.AfterLoad ) );
+
+		void ISceneStartup.OnClientInitialize() => OnStage?.Invoke( this, nameof( ISceneStartup.OnClientInitialize ) );
+	}
+
+	private class SerializationProbe : Component
+	{
+		public int Reads;
+		private int _value;
+
+		[Property]
+		public int Value
+		{
+			get { Reads++; return _value; }
+			set { _value = value; }
+		}
+	}
+
+	// Spawns a cullable (not AlwaysTransmit) networked object with controllable visibility.
+	private static GameObject SpawnNetworked( bool visible )
+	{
+		var go = new GameObject();
+		go.Components.Create<VisibilityController>().Visible = visible;
+		go.NetworkSpawn();
+		go.Network.AlwaysTransmit = false;
+		return go;
+	}
+
+	private static int CreateMsgCount( TestConnection connection )
+		=> connection.Messages.Count( m => m.Payload is ObjectCreateMsg );
+
+	private class VisibilityController : Component, Component.INetworkVisible
+	{
+		public bool Visible;
+
+		public bool IsVisibleToConnection( Connection connection, in BBox worldBounds ) => Visible;
+	}
+
 	private class NetworkTestComponent : Component
 	{
 		[Sync] public int SyncInt { get; set; }
+	}
+
+	private class QueryPropertyComponent : Component
+	{
+		public int Value = 1;
+		public int GetterCalls;
+
+#pragma warning disable CS0618 // Published code can still use the obsolete flag.
+		[Sync( SyncFlags.Query )]
+#pragma warning restore CS0618
+		public int SyncInt
+		{
+			get { GetterCalls++; return Value; }
+			set { Value = value; }
+		}
+	}
+
+	private class FromHostPropertyComponent : Component
+	{
+		[Property, Sync( SyncFlags.FromHost )]
+		public int FromHostInt { get; set; } = 1;
+	}
+
+	private class RegularPropertyComponent : Component
+	{
+		[Property, Sync]
+		public int RegularInt { get; set; } = 1;
 	}
 }

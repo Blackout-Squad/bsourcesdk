@@ -19,6 +19,8 @@ namespace Sandbox;
 [Expose, ActionGraphIgnore, ActionGraphExposeWhenCached]
 public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, IComponentLister, BytePack.ISerializer
 {
+	static readonly ProfileScope CpuCreate = new( "GameObject.Create" );
+
 	/// <summary>
 	/// The scene that this GameObject is in.
 	/// </summary>
@@ -132,6 +134,8 @@ public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, ICompon
 			_enabled = value;
 
 			UpdateEnabledStatus();
+
+			_net?.MarkDirty();
 		}
 	}
 
@@ -156,6 +160,7 @@ public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, ICompon
 	/// </summary>
 	public GameObject( GameObject parent, bool enabled = true, string name = null )
 	{
+		using var cpu = CpuCreate.Start();
 		Scene = this as Scene ?? parent?.Scene ?? Game.ActiveScene;
 		parent ??= Scene;
 
@@ -369,17 +374,15 @@ public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, ICompon
 		Transform.ClearLocalInterpolation();
 
 		//
-		// Tags could have changed
+		// Tags could have changed: the inherited token caches here and below are stale, and components hear about it
 		//
-		foreach ( var c in Components.GetAll( FindMode.EnabledInSelfAndDescendants ).OfType<Component>() )
-		{
-			c.OnTagsUpdatedInternal();
-		}
+		Tags.MarkDirty();
 
 		//
 		// Network owner could have changed
 		//
 		UpdateNetworkRoot();
+		_net?.MarkDirty();
 
 		//
 		// We might become (in)active now. oldParent is null during the constructor, we don't want
@@ -729,6 +732,12 @@ public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, ICompon
 		Name = $"{baseName} ({highestNumber + 1})";
 	}
 
+	/// <summary>
+	/// Returns this object and its descendants in depth-first order, optionally skipping disabled subtrees.
+	/// </summary>
+	/// <remarks>
+	/// Descendants are snapshotted after yielding this object.
+	/// </remarks>
 	[ActionGraphInclude, Pure]
 	public IEnumerable<GameObject> GetAllObjects( bool enabled )
 	{
@@ -737,7 +746,42 @@ public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, ICompon
 
 		yield return this;
 
-		foreach ( var child in Children.OfType<GameObject>().SelectMany( x => x.GetAllObjects( enabled ) ).ToArray() )
+		if ( Children.Count == 0 )
+			yield break;
+
+		var snapshot = new List<GameObject>( Children.Count );
+		Stack<(GameObject Parent, int ChildIndex)> parents = null;
+		var parent = this;
+		var childIndex = 0;
+
+		while ( true )
+		{
+			if ( childIndex < parent.Children.Count )
+			{
+				var child = parent.Children[childIndex++];
+				if ( child is null || (enabled && !child.Enabled) )
+					continue;
+
+				snapshot.Add( child );
+				if ( child.Children.Count == 0 )
+					continue;
+
+				parents ??= new();
+				parents.Push( (parent, childIndex) );
+				parent = child;
+				childIndex = 0;
+			}
+			else
+			{
+				if ( parents is null || !parents.TryPop( out var previous ) )
+					break;
+
+				parent = previous.Parent;
+				childIndex = previous.ChildIndex;
+			}
+		}
+
+		foreach ( var child in snapshot )
 		{
 			yield return child;
 		}
@@ -756,14 +800,19 @@ public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, ICompon
 	{
 		BBox? result = null;
 
-		Components.ExecuteEnabledInSelfAndDescendants<Component.IHasBounds>( x =>
+		Components.ExecuteEnabledInSelfAndDescendants<Component.IHasBounds, BBox?>( ref result, static ( Component.IHasBounds x, ref BBox? boundsSoFar ) =>
 		{
 			var bounds = x is Component c
 				? x.LocalBounds.Transform( c.WorldTransform )
 				: x.LocalBounds;
 
-			result = result.HasValue
-				? result.Value.AddBBox( bounds )
+			// Unbounded contributors (e.g. procedural meshes without Bounds report ±float.MaxValue)
+			// would turn the whole result into NaN/infinity, so leave them out
+			if ( !bounds.Size.IsFinite )
+				return;
+
+			boundsSoFar = boundsSoFar.HasValue
+				? boundsSoFar.Value.AddBBox( bounds )
 				: bounds;
 		} );
 

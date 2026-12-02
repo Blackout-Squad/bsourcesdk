@@ -2,39 +2,40 @@
 
 namespace Editor;
 
-class FolderNode : TreeNode<LocalAssetBrowser.Location>
+partial class FolderNode : TreeNode<LocalAssetBrowser.Location>
 {
 	public override string Name => Value.Name;
 	public string Icon { get; set; }
 	public bool TitleCase { get; set; } = false;
 
-	DirectoryEntry.FolderMetadata Metadata;
+	public bool IsPresent { get; private set; } = true;
 
-	FileSystemWatcher watcher;
+	FolderMetadata Metadata;
 
 	public FolderNode( LocalAssetBrowser.Location location ) : base( location )
 	{
 		Icon = location.Icon;
-		Metadata = DirectoryEntry.GetMetadata( Value.Path );
 
-		if ( location is DiskLocation )
+		IsPresent = Value.IsValid();
+
+		if ( location is DiskLocation && IsPresent )
 		{
-			watcher = new FileSystemWatcher( location.Path );
-			watcher.EnableRaisingEvents = true;
-			watcher.Created += OnExternalChanges;
-			watcher.Deleted += OnExternalChanges;
-			watcher.Renamed += OnExternalChanges;
+			Metadata = FolderMetadata.Load( location.Path );
+
+			// Watched for as long as this node is alive - DirectoryWatcher holds us weakly, so
+			// there's nothing here to keep hold of or clean up
+			DirectoryWatcher.Watch( location.Path, this );
 		}
 	}
 
-	~FolderNode()
+	[Event( "folder.metadata.changed" )]
+	void OnMetadataChanged( string directory )
 	{
-		watcher?.Dispose();
-	}
+		var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+		if ( Value is not DiskLocation || !string.Equals( Value.Path, directory, comparison ) ) return;
 
-	private void OnExternalChanges( object sender, FileSystemEventArgs e )
-	{
-		Dirty();
+		Metadata = FolderMetadata.Load( directory );
+		TreeView?.Update();
 	}
 
 	protected override void BuildChildren()
@@ -55,18 +56,19 @@ class FolderNode : TreeNode<LocalAssetBrowser.Location>
 
 		var rect = item.Rect;
 
-		Paint.SetPen( Theme.Yellow );
+		Paint.SetPen( Metadata?.Color ?? Theme.Yellow );
 		var iconRect = Paint.DrawIcon( rect, Icon, 18, TextFlag.LeftCenter );
 
-		if ( Value.ContentsIcon is not null )
+		var contentsIcon = string.IsNullOrEmpty( Metadata?.Icon ) ? Value.ContentsIcon : Metadata.Icon;
+		if ( contentsIcon is not null )
 		{
-			Paint.SetPen( Theme.Yellow );
-			Paint.DrawIcon( iconRect.Shrink( 0, 1, 0, 0 ), Value.ContentsIcon, 9, TextFlag.Center );
+			Paint.SetPen( Metadata?.Color ?? Theme.Yellow );
+			Paint.DrawIcon( iconRect.Shrink( 0, 1, 0, 0 ), contentsIcon, 9, TextFlag.Center );
 		}
 
 		rect.Left += 24;
 
-		Paint.SetPen( Theme.Text );
+		Paint.SetPen( IsPresent ? Theme.Text : Theme.TextDisabled );
 		Paint.SetDefaultFont();
 		Paint.DrawText( rect, TitleCase ? Name.ToTitleCase() : Name, TextFlag.LeftCenter );
 	}
@@ -91,6 +93,13 @@ class FolderNode : TreeNode<LocalAssetBrowser.Location>
 				ThisFolder = false,
 				Context = this
 			};
+
+			if ( AssetLocations.CanModifyFolder( diskLocation ) )
+			{
+				fcm.Menu.AddOption( "Delete", "delete", () => (TreeView as AssetLocations)?.DeleteFolder( diskLocation ), "editor.delete" );
+				fcm.Menu.AddOption( "Rename", "edit", () => AssetList.OpenRenameFlyout( fcm.Target, fcm.ScreenPosition ) );
+				fcm.Menu.AddSeparator();
+			}
 
 			EditorEvent.Run( "folder.contextmenu", fcm );
 
@@ -142,7 +151,6 @@ class FolderNode : TreeNode<LocalAssetBrowser.Location>
 				{
 					// Move Directory
 					EditorUtility.RenameDirectory( file, destinationFile );
-					DirectoryEntry.RenameMetadata( file, destinationFile );
 				}
 				else
 				{

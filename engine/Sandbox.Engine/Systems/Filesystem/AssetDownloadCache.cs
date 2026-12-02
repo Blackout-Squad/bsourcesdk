@@ -29,14 +29,17 @@ static class AssetDownloadCache
 	}
 
 	/// <summary>
+	/// Files a game server sent us. A crc can be forged, so these are kept apart from package
+	/// downloads, which only ever look up their own. Cache filenames never start with a dot.
+	/// </summary>
+	const string HostFolder = ".network";
+
+	/// <summary>
 	/// We have downloaded an asset file. Store it for reuse in the future
 	/// </summary>
-	public static string StoreFile( string relativePath, ulong crc, byte[] data )
+	public static string StoreFile( string relativePath, ulong crc, byte[] data, bool fromHost = false )
 	{
-		var cachePath = CreateCacheFilename( relativePath, crc );
-		var absPath = System.IO.Path.Combine( cacheFolder, cachePath );
-
-		// todo - check crc of data
+		var absPath = GetAbsolutePath( relativePath, crc, fromHost );
 
 		// make sure the directory tree exists
 		string directory = System.IO.Path.GetDirectoryName( absPath );
@@ -46,35 +49,6 @@ static class AssetDownloadCache
 		System.IO.File.WriteAllBytes( absPath, data );
 
 		return absPath;
-	}
-
-	/// <summary>
-	/// Try to mount the downloaded file with this path and crc. If it doesn't exist, return false
-	/// </summary>
-	public static bool IsFileDownloaded( string relativePath, ulong crc, out bool isCoreContent )
-	{
-		isCoreContent = false;
-		relativePath = relativePath.NormalizeFilename( true ).Trim( '/', '\\' );
-
-		// Don't download core content
-		if ( EngineFileSystem.CoreContent.FileExists( relativePath ) )
-		{
-			if ( EngineFileSystem.CoreContent.GetCrc( relativePath ) == crc )
-			{
-				isCoreContent = true;
-				return true;
-			}
-		}
-
-		var cachePath = CreateCacheFilename( relativePath, crc );
-		var absPath = System.IO.Path.Combine( cacheFolder, cachePath );
-
-		if ( !System.IO.File.Exists( absPath ) )
-		{
-			return false;
-		}
-
-		return true;
 	}
 
 	/// <summary>
@@ -95,11 +69,14 @@ static class AssetDownloadCache
 	/// <summary>
 	/// Generate the absolute path for this, whether it exists or not
 	/// </summary>
-	internal static string GetAbsolutePath( string path, ulong crc )
+	internal static string GetAbsolutePath( string path, ulong crc, bool fromHost = false )
 	{
-		return System.IO.Path.Combine( cacheFolder, CreateCacheFilename( path, crc ) );
+		var cachePath = CreateCacheFilename( path, crc );
+		return fromHost ? System.IO.Path.Combine( cacheFolder, HostFolder, cachePath ) : System.IO.Path.Combine( cacheFolder, cachePath );
 	}
 
+
+	static readonly System.Buffers.SearchValues<char> LegalExtensionChars = System.Buffers.SearchValues.Create( "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" );
 
 	static string[] _neverDownloadExtensions = new[] { ".dll", ".exe", ".bat", ".cmd", ".msi", ".scr", ".com", ".cpl", ".vbs", ".ps1", ".reg" };
 
@@ -112,8 +89,14 @@ static class AssetDownloadCache
 		if ( path.Length < 3 ) return false;
 		if ( path.Contains( ".." ) ) return false;
 
+		// Windows drops trailing spaces and dots and writes "::$DATA" streams to the file itself, so "x.dll " is x.dll
+		if ( path.Contains( ':' ) ) return false;
+
 		var ext = System.IO.Path.GetExtension( path );
 		if ( string.IsNullOrWhiteSpace( ext ) )
+			return false;
+
+		if ( ext.AsSpan( 1 ).ContainsAnyExcept( LegalExtensionChars ) )
 			return false;
 
 		if ( _neverDownloadExtensions.Contains( ext, StringComparer.OrdinalIgnoreCase ) )
@@ -123,36 +106,47 @@ static class AssetDownloadCache
 	}
 
 	/// <summary>
-	/// Given a file with a crc, create a unique cache filename for it
+	/// <see cref="ResolveCached"/>'s answer for a file core content already has, so nothing needs mounting.
 	/// </summary>
-	internal static string CreateGameCacheFilename( string path, string crc )
+	internal static readonly string CoreContent = "core";
+
+	/// <summary>
+	/// Where a cached copy of this file is: the absolute path in the download cache,
+	/// <see cref="CoreContent"/>, or null when it has to be downloaded. Only reads, safe off the main thread.
+	/// </summary>
+	internal static string ResolveCached( string path, ulong crc, bool includeHostFiles = false )
 	{
-		return $"{path.ToLowerInvariant().Md5()}.{crc}.cache";
+		path = path.NormalizeFilename( false ).Trim( '/', '\\' );
+		if ( EngineFileSystem.CoreContent.FileExists( path ) && EngineFileSystem.CoreContent.GetCrc( path ) == crc )
+			return CoreContent;
+
+		var cachedFile = GetAbsolutePath( path, crc );
+		if ( System.IO.File.Exists( cachedFile ) )
+			return cachedFile;
+
+		if ( !includeHostFiles )
+			return null;
+
+		var hostFile = GetAbsolutePath( path, crc, fromHost: true );
+		return System.IO.File.Exists( hostFile ) ? hostFile : null;
 	}
 
-	internal static bool TryMount( RedirectFileSystem fs, string path, ulong crc )
+	internal static bool TryMount( RedirectFileSystem fs, string path, ulong crc, bool includeHostFiles = false )
 	{
-		var gc = "/gamecache/" + CreateGameCacheFilename( path, crc.ToString( "x" ) );
-		if ( EngineFileSystem.Root.FileExists( gc ) )
-		{
-			//Log.Info( $"GAMECACHE: [{path}]" );
-			fs.AddAbsFile( path.NormalizeFilename( true ), EngineFileSystem.Root.GetFullPath( gc ) );
-			return true;
-		}
+		var resolved = ResolveCached( path, crc, includeHostFiles );
+		if ( resolved is null ) return false;
 
-		if ( IsFileDownloaded( path, crc, out var wasCoreContent ) )
-		{
-			if ( !wasCoreContent )
-			{
-				var cachePath = GetAbsolutePath( path, crc );
-				//Log.Info( $"DOWNLOAD: [{path}]" );
-				fs.AddAbsFile( path.NormalizeFilename( true ), cachePath );
-				return true;
-			}
+		Mount( fs, path, resolved );
+		return true;
+	}
 
-			return true;
-		}
+	/// <summary>
+	/// Mount a file at what <see cref="ResolveCached"/> found for it.
+	/// </summary>
+	internal static void Mount( RedirectFileSystem fs, string path, string resolved )
+	{
+		if ( ReferenceEquals( resolved, CoreContent ) ) return;
 
-		return false;
+		fs.AddAbsFile( path.NormalizeFilename( true ), resolved );
 	}
 }

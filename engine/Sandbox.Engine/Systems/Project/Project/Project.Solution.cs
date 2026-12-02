@@ -1,4 +1,4 @@
-using Sandbox.SolutionGenerator;
+﻿using Sandbox.SolutionGenerator;
 using System.IO;
 using System.Text.RegularExpressions;
 
@@ -11,10 +11,10 @@ public sealed partial class Project
 {
 	bool AddonTypeUsesCode()
 	{
-		if ( Config.Type == "game" ) return true;
+		if ( Config.Type is "game" or "menu" ) return true;
 		if ( Config.Type == "tool" ) return true;
 		if ( Config.Type == "library" ) return true;
-		if ( Config.Type == "addon" ) return true;
+		if ( Config.Type is "addon" or "mount" ) return true;
 
 		return false;
 	}
@@ -53,7 +53,7 @@ public sealed partial class Project
 			//
 			var compilerSettings = Config.GetCompileSettings();
 
-			if ( Config.Type == "game" )
+			if ( Config.Type is "game" or "menu" )
 			{
 				compilerSettings.IgnoreFolders.Add( "editor" );
 				compilerSettings.IgnoreFolders.Add( "unittest" );
@@ -62,6 +62,9 @@ public sealed partial class Project
 			project = generator.AddProject( Config.Type, Config.FullIdent, projectName, GetCodePath(), compilerSettings );
 			project.Folder = projectFolder;
 			project.SandboxProjectFilePath = ConfigFilePath;
+
+			// The host migration analyzers only make sense for a game that keeps the lobby alive when the host leaves
+			project.CompilerProperties["SandboxHostMigration"] = UsesHostMigration() ? "true" : "false";
 
 			//
 			// Add each reference to the project
@@ -97,29 +100,31 @@ public sealed partial class Project
 				if ( Config.Ident != "toolbase" )
 					project.PackageReferences.Add( "local.toolbase" );
 			}
-			else if ( Config.Type == "game" || Config.Type == "library" || Config.Type == "addon" )
+			else if ( Config.Type is "game" or "menu" or "library" or "addon" or "mount" )
 			{
 				project.AddAspComponentsGlobalUsing();
 				project.AddGameNamespaceGlobalStatic();
-
-				if ( Config.FullIdent != "local.base" && !project.PackageReferences.Contains( "local.base" ) )
-				{
-					project.PackageReferences.Add( "local.base" );
-				}
 			}
 
-			if ( (Config.Type == "game" || Config.Type == "addon") && !IsBuiltIn )
+			if ( Config.Type is "game" or "addon" or "mount" )
 			{
 				AddLibrariesToProject( project );
 			}
+
+			if ( Config.Type == "addon" )
+			{
+				AddParentPackageReferenceToProject( project );
+			}
 		}
 
-		if ( Config.Type == "game" || Config.Type == "library" || Config.Type == "addon" )
+		ProjectInfo editorProject = null;
+
+		if ( Config.Type is "game" or "menu" or "library" or "addon" or "mount" )
 		{
 			//
 			// Editor project
 			//
-			var editorProject = AddEditorProjectFrom( projectName, generator );
+			editorProject = AddEditorProjectFrom( projectName, generator );
 			if ( editorProject is not null )
 			{
 				editorProject.Folder = projectFolder;
@@ -128,21 +133,21 @@ public sealed partial class Project
 				if ( project is not null )
 					editorProject.PackageReferences.Add( project.Name );
 			}
+		}
 
-			//
-			// Unit test project
-			//
-			var testProject = AddUnitTestProjectFrom( projectName, generator );
-			if ( testProject is not null )
-			{
-				testProject.Folder = projectFolder;
+		//
+		// Unit test project, for tools too
+		//
+		var testProject = AddUnitTestProjectFrom( projectName, generator );
+		if ( testProject is not null )
+		{
+			testProject.Folder = projectFolder;
 
-				if ( project is not null )
-					testProject.PackageReferences.Add( project.Name );
+			if ( project is not null )
+				testProject.PackageReferences.Add( project.Name );
 
-				if ( editorProject is not null )
-					testProject.PackageReferences.Add( editorProject.Name );
-			}
+			if ( editorProject is not null )
+				testProject.PackageReferences.Add( editorProject.Name );
 		}
 	}
 
@@ -150,7 +155,7 @@ public sealed partial class Project
 	{
 		foreach ( var library in Project.Libraries.Where( x => x.HasCodePath() ) )
 		{
-			project.PackageReferences.Add( library.Package.GetIdent( false, false ) );
+			project.PackageReferences.Add( library.Package.FullIdent );
 		}
 	}
 
@@ -202,11 +207,6 @@ public sealed partial class Project
 		{
 			project.AddAspComponentsGlobalUsing();
 			project.AddGameNamespaceGlobalStatic();
-
-			if ( !project.PackageReferences.Contains( "local.base" ) )
-			{
-				project.PackageReferences.Add( "local.base" );
-			}
 		}
 
 		if ( Config.Type == "game" )
@@ -215,6 +215,36 @@ public sealed partial class Project
 		}
 
 		return project;
+	}
+
+	/// <summary>
+	/// Writes the parent package's assembly to .sbox/bin and adds a project reference for Intellisense.
+	/// </summary>
+	void AddParentPackageReferenceToProject( ProjectInfo project )
+	{
+		var parentPackage = Config.GetMetaOrDefault<string>( "ParentPackage", null );
+
+		if ( string.IsNullOrWhiteSpace( parentPackage ) )
+			return;
+
+		if ( !Package.TryParseIdentParts( parentPackage, out var parentParts ) )
+			return;
+
+		var parentAp = PackageManager.Find( parentPackage );
+		if ( parentAp?.AssemblyFileSystem is null )
+			return;
+
+		var dllName = $"package.{parentParts.org}.{parentParts.package}.dll";
+		var found = parentAp.AssemblyFileSystem.FindFile( "/", dllName, true ).FirstOrDefault();
+		if ( found is null )
+			return;
+
+		var bytes = parentAp.AssemblyFileSystem.ReadAllBytes( found ).ToArray();
+		var binDir = System.IO.Path.Combine( GetRootPath(), ".sbox", "bin" );
+		System.IO.Directory.CreateDirectory( binDir );
+		System.IO.File.WriteAllBytes( System.IO.Path.Combine( binDir, dllName ), bytes );
+
+		project.PackageReferences.Add( Path.Combine( binDir, dllName ) );
 	}
 
 	ProjectInfo AddEditorProjectFrom( string projectName, Sandbox.SolutionGenerator.Generator generator )
@@ -234,12 +264,12 @@ public sealed partial class Project
 			project.References.Add( $"{reference}.dll" );
 		}
 
-		if ( (Config.Type == "game" || Config.Type == "addon") && !IsBuiltIn )
+		if ( Config.Type is "game" or "addon" or "mount" )
 		{
 			// editor libraries
 			foreach ( var library in Libraries.Where( x => x.HasEditorPath() ) )
 			{
-				project.PackageReferences.Add( $"{library.Package.GetIdent( false, false )}.editor" );
+				project.PackageReferences.Add( $"{library.Package.FullIdent}.editor" );
 			}
 		}
 
@@ -275,6 +305,17 @@ public sealed partial class Project
 		project.AddGameNamespaceGlobalStatic();
 
 		return project;
+	}
+
+	/// <summary>
+	/// Games read Networking.config; libraries are assumed to be used by games that migrate.
+	/// </summary>
+	internal bool UsesHostMigration()
+	{
+		if ( Config.Type != "game" )
+			return true;
+
+		return !ProjectSettings.Load<NetworkingSettings>( ProjectSettingsFileSystem, "Networking.config" ).DestroyLobbyWhenHostLeaves;
 	}
 }
 
@@ -339,4 +380,5 @@ file static class ProjectExtensions
 			project.GlobalStatic.Add( "Sandbox.Internal.GlobalGameNamespace" );
 		}
 	}
+
 }

@@ -18,9 +18,19 @@ namespace Sandbox
 			Scene Scene { get; }
 
 			/// <summary>
+			/// Whether this is the active editor session. Used for selection-driven previews.
+			/// </summary>
+			bool IsActive => true;
+
+			/// <summary>
 			/// True if this scene has unsaved changes
 			/// </summary>
 			bool HasUnsavedChanges { get; set; }
+
+			/// <summary>
+			/// Marks generated references for saving during a compile without recording an authored edit.
+			/// </summary>
+			void MarkBakeReferencesChanged() => HasUnsavedChanges = true;
 
 			/// <summary>
 			/// Selection system for this session

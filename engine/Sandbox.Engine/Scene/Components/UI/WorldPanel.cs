@@ -19,6 +19,12 @@ public sealed class WorldPanel : Renderer, IRootPanelComponent
 	[Property] public bool LookAtCamera { get; set; }
 	[Property] public Vector2 PanelSize { get; set; } = new Vector2( 512 );
 
+	/// <summary>
+	/// Whether the panel is affected by lighting.
+	/// </summary>
+	[Property]
+	public bool Lighting { get; set; }
+
 	// todo: show these as group buttons
 
 	[Property] public HAlignment HorizontalAlign { get; set; } = HAlignment.Center;
@@ -86,7 +92,7 @@ public sealed class WorldPanel : Renderer, IRootPanelComponent
 
 	protected override void DrawGizmos()
 	{
-		using ( Gizmo.Scope( null, new Transform( 0, Rotation.From( 0, 90, -90 ), Sandbox.UI.WorldPanel.ScreenToWorldScale ) ) )
+		using ( Gizmo.PushScope( null, new Transform( 0, Rotation.From( 0, 90, -90 ), Sandbox.UI.WorldPanel.ScreenToWorldScale ) ) )
 		{
 			var r = CalculateRect();
 
@@ -110,6 +116,7 @@ public sealed class WorldPanel : Renderer, IRootPanelComponent
 		worldPanel.Transform = WorldTransform;
 		worldPanel.Tags.SetFrom( GameObject.Tags );
 		worldPanel.MaxInteractionDistance = InteractionRange;
+		worldPanel.Lighting = Lighting;
 
 		OnSceneObjectCreated( worldPanel.SceneObject );
 		OnRenderOptionsChanged();
@@ -148,6 +155,7 @@ public sealed class WorldPanel : Renderer, IRootPanelComponent
 		}
 
 		worldPanel.Transform = WorldTransform.WithRotation( currentRot ).WithScale( currentScale * RenderScale );
+		worldPanel.Lighting = Lighting;
 
 		var rect = CalculateRect();
 

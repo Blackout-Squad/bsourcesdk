@@ -16,6 +16,7 @@ public class PackageWrapMinimal
 	public string Thumb { get; set; }
 	public string ThumbWide { get; set; }
 	public string ThumbTall { get; set; }
+	public PackageThumbnailSet Thumbnails { get; set; }
 	public string VideoThumb { get; set; }
 	public string TypeName { get; set; }
 	public DateTimeOffset Updated { get; set; }
@@ -38,6 +39,12 @@ public class PackageWrapMinimal
 	/// updated-since-you-played, etc. Computed at wrap time; may be empty, never null.
 	/// </summary>
 	public List<PackageFlair> Flair { get; set; } = [];
+
+	/// <summary>
+	/// The current version's metadata, for package types whose metadata is small enough to
+	/// ship on listings (games - see <see cref="GameMetaData"/>). Null for other types.
+	/// </summary>
+	public BaseMetaData Metadata { get; set; }
 
 	// Added afterwards, describes how a user interacted with this package
 	public PackageInteraction Interaction { get; set; }

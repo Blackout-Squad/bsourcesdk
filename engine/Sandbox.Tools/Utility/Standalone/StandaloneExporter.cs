@@ -19,6 +19,8 @@ public partial class StandaloneExporter
 	public Action<ExportProgress> OnProgressChanged { get; set; }
 
 	private List<QueuedFile> _files = new();
+	private readonly List<string> _temporarySources = new();
+	private readonly Dictionary<string, int> _destinations = new( StringComparer.OrdinalIgnoreCase );
 	private ExportConfig _exportConfig;
 
 	StandaloneExporter( ExportConfig config )
@@ -75,21 +77,26 @@ public partial class StandaloneExporter
 	{
 		Logger.Info( $"Exporting {Project.Config.Title} to {_exportConfig.TargetDir}" );
 
+		ValidateExecutableName( _exportConfig.ExecutableName );
+
 		Logger.Info( $"Compiling assemblies.." );
 		await Compile();
 
 		Logger.Info( $"Building manifest.." );
 		await BuildManifest();
 
+		Logger.Info( $"Writing executable.." );
+		WriteExecutable();
+
 		Logger.Info( $"Copying files.." );
 		await CopyAllFiles();
 
 		Logger.Info( $"Export complete!" );
-		OnFinish();
 	}
 
 	private async Task BuildManifest()
 	{
+		// The compiled game assemblies, into assets/.bin
 		if ( _exportConfig.AssemblyFiles is not null )
 		{
 			foreach ( var f in _exportConfig.AssemblyFiles )
@@ -97,11 +104,6 @@ public partial class StandaloneExporter
 				if ( f.Value is byte[] bytes )
 				{
 					await AddFile( bytes, f.Key );
-				}
-
-				if ( f.Value is string json )
-				{
-					await AddFile( json, f.Key );
 				}
 			}
 		}
@@ -115,39 +117,35 @@ public partial class StandaloneExporter
 		// Make sure we're copying into a directory that exists
 		Directory.CreateDirectory( _exportConfig.TargetDir );
 
-		// Create standalone properties
+		// Create standalone properties - these go into the executable's resources, see WriteExecutable
 		StandaloneManifest = CreateStandaloneManifest( _exportConfig.TargetDir );
-		WriteStandaloneManifest( _exportConfig.TargetDir );
 
 		// Build queue
 		QueueAddonFiles( _exportConfig.TargetDir, BuildStep.CopyProjectAssets );
 		QueueBaseFiles( _exportConfig.TargetDir );
 	}
 
-	private void OnFinish()
-	{
-		if ( !string.IsNullOrEmpty( _exportConfig.TargetIcon ) )
-			IconUpdater.UpdateExeIcon( $"{_exportConfig.TargetDir}/{StandaloneManifest.ExecutableName}.exe", _exportConfig.TargetIcon );
-	}
-
 	private async Task CopyAllFiles()
 	{
 		var orderedFiles = _files.OrderBy( x => x.Step );
-		foreach ( var f in orderedFiles )
+		try
 		{
-			await CopyFileAsync( f );
+			foreach ( var f in orderedFiles )
+			{
+				await CopyFileAsync( f );
+			}
+		}
+		finally
+		{
+			foreach ( var source in _temporarySources )
+			{
+				try { File.Delete( source ); }
+				catch ( Exception exception ) { Logger.Warning( exception, $"Couldn't remove temporary export file {source}" ); }
+			}
+			_temporarySources.Clear();
 		}
 	}
 
-	private void WriteStandaloneManifest( string targetDir )
-	{
-		var gameDataPath = Path.Combine( targetDir, Standalone.GamePath );
-		Directory.CreateDirectory( gameDataPath );
-
-		var serializedProperties = JsonSerializer.Serialize( StandaloneManifest );
-		var manifestPath = Path.Combine( targetDir, Standalone.GamePath, Standalone.ManifestName );
-		File.WriteAllText( manifestPath, serializedProperties );
-	}
 
 	private StandaloneManifest CreateStandaloneManifest( string baseDir )
 	{
@@ -196,51 +194,19 @@ public partial class StandaloneExporter
 		}
 
 		{
-			// Get all core files - only the ones we absolutely need, because everything else should
-			// already have been copied into the addon itself.
-			// This is mainly stuff like dev textures that are necessary for the engine to run.
-			QueueFrom( GetCoreFiles( engineDir ) );
+			// The engine's own content. The game's assets, and anything they reference, are already in the manifest.
+			var coreFiles = GetCoreFiles( engineDir );
+			QueueFrom( coreFiles );
+
+			// Resources the engine loads by name for what the game uses, like surfaces' impact sounds and decals. Beside the
+			// game's assets, so ones it has already are only copied once.
+			foreach ( var reference in GetImpliedResources( engineDir, coreFiles ) )
+			{
+				QueueCopy( reference.AbsolutePath, Path.Combine( baseDir, Standalone.GamePath, reference.RelativePath ), BuildStep.CopyCoreAssets );
+			}
 
 			// Fetch all the DLLs we need to run the engine
 			QueueFrom( GetDllFiles( engineDir ) );
-		}
-
-		//
-		// Copy core compiled files
-		//
-		{
-			void QueueCompiled( string dir, BuildStep type )
-			{
-				foreach ( var subdir in Directory.GetDirectories( dir ) )
-				{
-					QueueCompiled( subdir, type );
-				}
-
-				foreach ( var file in Directory.GetFiles( dir ) )
-				{
-					var relativePath = Path.GetRelativePath( engineDir, file );
-					var targetPath = Path.Combine( baseDir, relativePath );
-
-					if ( Path.GetExtension( file ).EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) )
-						QueueCopy( file, targetPath, type );
-				}
-			}
-
-			// Copy all from enabled addons, in case they reference anything at runtime
-			// (e.g. UI shaders in base)
-			QueueCompiled( $"{engineDir}/addons/base", BuildStep.CopyProjectAssets );
-
-			// Get all core files - only the ones we absolutely need, because everything else should
-			// already have been copied into the addon itself.
-			// This is mainly stuff like dev textures that are necessary for the engine to run.
-			foreach ( var file in GetCoreFiles( engineDir ) )
-			{
-				var relativePath = Path.GetRelativePath( engineDir, file );
-				var targetPath = Path.Combine( baseDir, relativePath );
-
-				if ( Path.GetExtension( file ).EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) )
-					QueueCopy( file, targetPath, BuildStep.CopyCoreAssets );
-			}
 		}
 
 		//
@@ -266,52 +232,6 @@ public partial class StandaloneExporter
 		}
 
 		//
-		// Copy:
-		// - addons/base/ui/*
-		// - addons/base/fonts/*
-		//
-		{
-			void QueueAll( string dir, BuildStep type )
-			{
-				foreach ( var subdir in Directory.GetDirectories( dir ) )
-				{
-					QueueAll( subdir, type );
-				}
-
-				foreach ( var file in Directory.GetFiles( dir ) )
-				{
-					var relativePath = Path.GetRelativePath( engineDir, file );
-					var targetPath = Path.Combine( baseDir, relativePath );
-
-					QueueCopy( file, targetPath, type );
-				}
-			}
-
-			QueueAll( $"{engineDir}/addons/base/assets/ui", BuildStep.CopyBaseAssets ); // Necessary
-			QueueAll( $"{engineDir}/addons/base/assets/fonts", BuildStep.CopyBaseAssets ); // Necessary
-		}
-
-		//
-		// Copy exe
-		//
-		{
-			QueueCopy( $"{engineDir}/sbox-standalone.exe", $"{baseDir}/{StandaloneManifest.ExecutableName}.exe", BuildStep.FinalizeExecutable );
-
-			// Can we get rid of these somehow?
-			QueueCopy( $"{engineDir}/sbox-standalone.dll", $"{baseDir}/sbox-standalone.dll", BuildStep.FinalizeExecutable );
-			QueueCopy( $"{engineDir}/sbox-standalone.runtimeconfig.json", $"{baseDir}/sbox-standalone.runtimeconfig.json", BuildStep.FinalizeExecutable );
-		}
-
-		//
-		// Copy bxproj for base + addon - ideally we should store these in an embedded resource inside the exe
-		//
-		{
-			var bxprojPath = Path.Combine( baseDir, Standalone.GamePath, ".bxproj" );
-			QueueCopy( $"{_exportConfig.Project.ConfigFilePath}", bxprojPath, BuildStep.CopyMisc );
-			QueueCopy( $"{engineDir}/addons/base/.bxproj", $"{baseDir}/addons/base/.bxproj", BuildStep.CopyMisc );
-		}
-
-		//
 		// Copy loose files
 		//
 		{
@@ -320,20 +240,84 @@ public partial class StandaloneExporter
 		}
 
 		//
-		// Splash screen image
-		// Has to be part of core (maybe we can change this)
+		// Splash screen image, which the splash reads as a PNG before the resource system starts. Without one, the
+		// game starts on black: an exported game's loading screens don't show the platform's logo.
 		//
 		if ( !string.IsNullOrEmpty( _exportConfig.StartupImage ) )
 		{
-			var path = _exportConfig.StartupImage;
-			var startupImagePath = Path.Combine( _exportConfig.Project.GetAssetsPath(), path + "_c" );
-			QueueCopy( $"{startupImagePath}", $"{baseDir}/core/materials/startup_background.vtex_c", BuildStep.CopyMisc );
+			using var image = LoadStartupImage( _exportConfig.StartupImage );
+			QueueStartupImagePng( image, $"{baseDir}/core/materials/startup_background_color.png" );
 		}
 	}
 
+	static readonly string[] StartupImageExtensions = [".png", ".jpg", ".jpeg"];
+
+	/// <summary>
+	/// The startup image as a bitmap, from an image file or a texture asset. Paths are absolute, as the image picker
+	/// stores them, or relative to the project's assets.
+	/// </summary>
+	private Bitmap LoadStartupImage( string path )
+	{
+		if ( StartupImageExtensions.Contains( Path.GetExtension( path ), StringComparer.OrdinalIgnoreCase ) )
+		{
+			var file = Path.IsPathRooted( path ) ? path : Path.Combine( Project.GetAssetsPath(), path );
+			var bitmap = File.Exists( file ) ? Bitmap.CreateFromBytes( File.ReadAllBytes( file ) ) : null;
+			if ( bitmap is null || !bitmap.IsValid )
+				throw new InvalidOperationException( $"Couldn't read selected startup image '{path}'" );
+
+			return bitmap;
+		}
+
+		// The resource system only loads asset-relative paths
+		if ( Path.IsPathRooted( path ) && AssetSystem.FindByPath( path ) is { } asset )
+			path = asset.Path;
+
+		var texture = Texture.Load( path, false );
+		if ( texture is null || !texture.IsValid || texture.IsError )
+			throw new InvalidOperationException( $"Couldn't load selected startup image '{path}'" );
+
+		using var textureBitmap = texture.GetBitmap();
+		if ( textureBitmap is null || !textureBitmap.IsValid )
+			throw new InvalidOperationException( $"Couldn't read selected startup image '{path}'" );
+
+		var desc = g_pRenderDevice.GetTextureDesc( texture.native );
+		var width = desc.m_nDisplayRectWidth > 0 ? Math.Min( desc.m_nDisplayRectWidth, textureBitmap.Width ) : textureBitmap.Width;
+		var height = desc.m_nDisplayRectHeight > 0 ? Math.Min( desc.m_nDisplayRectHeight, textureBitmap.Height ) : textureBitmap.Height;
+		return textureBitmap.Crop( new Rect( 0, 0, width, height ) );
+	}
+
+	private void QueueStartupImagePng( Bitmap image, string destination )
+	{
+		var source = Path.Combine( Path.GetTempPath(), $"sbox-startup-{Guid.NewGuid():N}.png" );
+		try
+		{
+			File.WriteAllBytes( source, image.ToPng() );
+			_temporarySources.Add( source );
+			QueueCopy( source, destination, BuildStep.CopyMisc );
+		}
+		catch
+		{
+			File.Delete( source );
+			throw;
+		}
+	}
+
+	/// <summary>
+	/// Copy a file into the export, once. The last queued for a destination wins, like a chosen startup image over the default.
+	/// </summary>
 	private void QueueCopy( string source, string dest, BuildStep type )
 	{
-		_files.Add( new QueuedFile( source, dest, type ) );
+		var file = new QueuedFile( source, dest, type );
+		var destination = Path.GetFullPath( dest );
+
+		if ( _destinations.TryGetValue( destination, out var index ) )
+		{
+			_files[index] = file;
+			return;
+		}
+
+		_destinations[destination] = _files.Count;
+		_files.Add( file );
 	}
 
 	private async Task CopyFileAsync( QueuedFile file )

@@ -2,26 +2,37 @@ using System.Collections.Generic;
 using BlowoutTeamSoft.Engine.Exceptions;
 using BlowoutTeamSoft.Engine.Interfaces.GPU;
 using BlowoutTeamSoft.Engine.Interfaces.Rendering;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Runtime.CompilerServices;
 
 namespace Sandbox.Rendering;
 
 
+/// <summary>
+/// Records rendering commands for deferred playback on the render thread.
+/// </summary>
+[Expose]
 public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBlowoutGPUPullDispatchCommand
 {
 	readonly Lock _lock = new Lock();
 
 	private string _debugName;
-	private string _markerName = "CommandList";
+	private ProfilingSampler _sampler = DefaultSampler;
+
+	static readonly ProfilingSampler DefaultSampler = new( "CommandList" );
 
 	public string DebugName
 	{
 		get => _debugName;
 		set
 		{
+			// Building a sampler encodes the name for native, so don't redo it for the same value
+			if ( _debugName == value )
+				return;
+
 			_debugName = value;
-			_markerName = string.IsNullOrEmpty( value ) ? "CommandList" : string.Concat( "CommandList: ", value );
+			_sampler = string.IsNullOrEmpty( value ) ? DefaultSampler : new ProfilingSampler( value );
 		}
 	}
 
@@ -61,10 +72,21 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 
 		public StringToken Token;
 
+		// Instance counts remain exact integers.
+		public int Count;
+
+		/// <summary>
+		/// Identifies a deferred view without boxing or allocating a key object.
+		/// </summary>
+		public long ViewId;
+
 		public Vector4 Data1;
 		public Vector4 Data2;
 		public Vector4 Data3;
+		// Matrix attributes are written across Data1..Data4 through a reinterpret of Data1.
+#pragma warning disable CS0649
 		public Vector4 Data4;
+#pragma warning restore CS0649
 	}
 
 	/// <summary>
@@ -82,16 +104,39 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 		data.Execute = execute;
 
 		lock ( _lock )
+		{
 			_entries.Add( data );
+		}
 	}
+
+	// Struct payloads too big for an Entry, written here instead of boxed. Reused across Reset.
+	byte[] _payload = [];
+	int _payloadUsed;
+
+	/// <summary>
+	/// Add an entry with a struct payload, read back with <see cref="ReadPayload{T}"/>. Uses <see cref="Entry.Count"/>.
+	/// </summary>
+	void AddEntry<T>( delegate*< ref Entry, CommandList, void > execute, Entry data, in T payload ) where T : unmanaged
+	{
+		data.Execute = execute;
+
+		lock ( _lock )
+		{
+			var size = Unsafe.SizeOf<T>();
+			if ( _payloadUsed + size > _payload.Length )
+				Array.Resize( ref _payload, Math.Max( Math.Max( _payload.Length * 2, 256 ), _payloadUsed + size ) );
+
+			MemoryMarshal.Write( _payload.AsSpan( _payloadUsed ), in payload );
+			data.Count = _payloadUsed;
+			_payloadUsed += size;
+			_entries.Add( data );
+		}
+	}
+
+	T ReadPayload<T>( in Entry entry ) where T : unmanaged => MemoryMarshal.Read<T>( _payload.AsSpan( entry.Count ) );
 
 	[Obsolete]
 	RenderAttributes attributes => Graphics.Attributes;
-
-	/// <summary>
-	/// Access to simple 2D painting functions to draw shapes and text.
-	/// </summary>
-	public HudPainter Paint => new HudPainter( this );
 
 	/// <summary>
 	/// This lives for the lifetime of the command list and is 
@@ -102,6 +147,14 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 		public Dictionary<string, RenderTarget> renderTargets = new();
 
 		/// <summary>
+		/// Resolved view metadata for this playback, shared with inserted command lists.
+		/// </summary>
+		public Dictionary<long, ViewData> views = new();
+
+		public Stack<(RenderTarget Target, NativeEngine.RenderViewport Viewport)> renderTargetStack = new();
+		public Stack<OpenScope> openScopes = new();
+
+		/// <summary>
 		/// Should be called at the end of usage
 		/// </summary>
 		public void Reset()
@@ -109,6 +162,11 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 			// We just clear the list - RenderTargets get freed and 
 			// re-added to the pool automatically.
 			renderTargets.Clear();
+			views.Clear();
+			renderTargetStack.Clear();
+
+			// Execution closes these itself, this is only here so a pooled state never carries one forward
+			openScopes.Clear();
 		}
 
 		/// <summary>
@@ -171,8 +229,17 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 		// another thread is mid-execute would corrupt them. The lock makes that safe.
 		lock ( _lock )
 		{
+			if ( _resources is not null )
+			{
+				foreach ( var resource in _resources )
+					resource.Reset();
+			}
+
 			Attributes.ClearRenderTargets();
+			drawAttributeAccess?.ClearRenderTargets();
+			drawAttributes?.Clear( false );
 			_entries.Clear();
+			_payloadUsed = 0;
 		}
 	}
 
@@ -342,9 +409,9 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
-			Graphics.Attributes.SetData( entry.Token, (T)entry.Object2 );
+			Graphics.Attributes.SetData( entry.Token, commandList.ReadPayload<T>( entry ) );
 		}
-		AddEntry( &Execute, new Entry { Token = token, Object2 = data } );
+		AddEntry( &Execute, new Entry { Token = token }, data );
 	}
 
 	[Obsolete]
@@ -481,6 +548,14 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 			// under us on another thread.
 			lock ( other._lock )
 			{
+				// Inserted lists need the same resource preparation as direct execution.
+				// In particular, Painter must invalidate its previous execution's GPU copy.
+				if ( other._resources is not null )
+				{
+					foreach ( var resource in other._resources )
+						resource.BeginExecute();
+				}
+
 				for ( int i = 0; i < other._entries.Count; i++ )
 				{
 					var e = other._entries[i];
@@ -502,47 +577,23 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 		if ( !Enabled )
 			return;
 
-		// lock - we only want to excute this once at a time, because
-		// we have local state (renderTargets). If this turns out to be
-		// a big problem we can probably create a system where we pass the
-		// stat around.
+		// One execution at a time: the render-target stack is per-list state.
 		lock ( _lock )
 		{
-			// Store previous state
-			var lastState = state;
+			var listScope = OpenScopeFor( _sampler );
 
-			// Get a new state
-			state = ObjectPool<State>.Get();
-
-			// Begin a debug marker scope so PIX/RenderDoc show this list
-			Graphics.Context.BeginPixEvent( _markerName );
-
-			// GPU Profiler timestamp
-			NativeEngine.CSceneSystem.SetManagedPerfMarker( Graphics.Context, _debugName ?? "CommandList" );
-
-			// Execute all commands
 			try
 			{
-				var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan( _entries );
-				for ( int i = 0; i < span.Length; i++ )
-				{
-					ref var entry = ref span[i];
-					entry.Execute( ref entry, this );
-				}
+				ExecuteEntries();
 			}
 			catch ( System.Exception e )
 			{
-				Log.Warning( e, "Error when executing CommandList" );
+				Log.Warning( e, $"Error when executing CommandList {_debugName}" );
 			}
-
-			Graphics.Context.EndPixEvent();
-
-			// Reset the state and return to the pool
-			state.Reset();
-			ObjectPool<State>.Return( state );
-
-			// Restore to the previous state
-			state = lastState;
+			finally
+			{
+				CloseScope( Graphics.Context, listScope );
+			}
 		}
 	}
 
@@ -649,6 +700,27 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	}
 
 	/// <summary>
+	/// Draws instances of a model using GPU instancing, with per-instance transforms read from
+	/// <paramref name="transformBuffer"/> and the instance count provided by indirect draw arguments.
+	/// Feeds the standard `GetTransformMatrix()` path, so normal/custom material shaders render unchanged.
+	/// </summary>
+	/// <param name="model">The model to draw</param>
+	/// <param name="transformBuffer">Per-instance transforms, indexed 0..count-1</param>
+	/// <param name="indirectArgs">Buffer containing the DrawIndexedInstancedArguments</param>
+	/// <param name="argsOffset">Optional byte offset into the indirect args buffer</param>
+	/// <param name="lodLevel">LOD level to render (0 = highest detail)</param>
+	/// <param name="attributes">Optional attributes to apply only for this draw call</param>
+	public void DrawModelInstancedIndirect( Model model, GpuBuffer transformBuffer, GpuBuffer indirectArgs, int argsOffset = 0, int lodLevel = 0, RenderAttributes attributes = null )
+	{
+		static void Execute( ref Entry entry, CommandList commandList )
+		{
+			Graphics.DrawModelInstancedIndirect( (Model)entry.Object1, (GpuBuffer)entry.Object2, (GpuBuffer)entry.Object3, (int)entry.Data1.x, (int)entry.Data1.y, (RenderAttributes)entry.Object4 );
+		}
+
+		AddEntry( &Execute, new Entry { Object1 = model, Object2 = transformBuffer, Object3 = indirectArgs, Data1 = new Vector4( argsOffset, lodLevel, 0, 0 ), Object4 = attributes } );
+	}
+
+	/// <summary>
 	/// Draws multiple instances of a model using GPU instancing.
 	/// This is similar to <see cref="DrawModelInstancedIndirect(Model, GpuBuffer, int, RenderAttributes)"/>,
 	/// except the count is provided from the CPU rather than via a GPU buffer.
@@ -716,38 +788,69 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	/// <param name="vertexBuffer">The GPU buffer containing vertex data.</param>
 	/// <param name="material">The material to use for rendering.</param>
 	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
-	/// <param name="bufferOffset">Optional byte offset into the indirect buffer.</param>
+	/// <param name="bufferOffset">Optional element offset into the indirect buffer.</param>
 	/// <param name="attributes">Optional render attributes to apply only for this draw call.</param>
 	/// <param name="primitiveType">The type of primitives to render. Defaults to triangles.</param>
 	public void DrawInstancedIndirect<T>( GpuBuffer<T> vertexBuffer, Material material, GpuBuffer indirectBuffer, uint bufferOffset = 0, RenderAttributes attributes = null, Graphics.PrimitiveType primitiveType = Graphics.PrimitiveType.Triangles ) where T : unmanaged
+		=> DrawInstancedIndirect( vertexBuffer, material, indirectBuffer, bufferOffset, attributes, primitiveType, 1 );
+
+	/// <summary>
+	/// Draws instanced geometry using a vertex buffer, executing one or more indirect draw arguments stored in a GPU buffer.
+	/// </summary>
+	/// <typeparam name="T">The vertex type used for vertex layout.</typeparam>
+	/// <param name="vertexBuffer">The GPU buffer containing vertex data.</param>
+	/// <param name="material">The material to use for rendering.</param>
+	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
+	/// <param name="bufferOffset">Element offset into the indirect buffer.</param>
+	/// <param name="attributes">Render attributes to apply only for this draw call, or null.</param>
+	/// <param name="primitiveType">The type of primitives to render.</param>
+	/// <param name="drawCount">Number of draw argument structs to read and execute.</param>
+	/// <param name="stride">Byte stride between draw argument structs. Use this when your indirect buffer packs extra per-draw userdata. Must be a multiple of 4 and at least the size of the draw argument struct. 0 uses the natural size.</param>
+	public void DrawInstancedIndirect<T>( GpuBuffer<T> vertexBuffer, Material material, GpuBuffer indirectBuffer, uint bufferOffset, RenderAttributes attributes, Graphics.PrimitiveType primitiveType, uint drawCount, uint stride = 0 ) where T : unmanaged
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
-			Graphics.DrawInstancedIndirect( (GpuBuffer<T>)entry.Object1, (Material)entry.Object2, (GpuBuffer)entry.Object3, (uint)entry.Data1.x, (RenderAttributes)entry.Object4, (Graphics.PrimitiveType)(int)entry.Data1.y );
+			Graphics.DrawInstancedIndirect( (GpuBuffer<T>)entry.Object1, (Material)entry.Object2, (GpuBuffer)entry.Object3, (uint)entry.Data1.x, (RenderAttributes)entry.Object4, (Graphics.PrimitiveType)(int)entry.Data1.y, (uint)entry.Data1.z, (uint)entry.Data1.w );
 		}
 
-		AddEntry( &Execute, new Entry { Object1 = vertexBuffer, Object2 = material, Object3 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, 0, 0 ), Object4 = attributes } );
+		AddEntry( &Execute, new Entry { Object1 = vertexBuffer, Object2 = material, Object3 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, drawCount, stride ), Object4 = attributes } );
 	}
 
 	/// <summary>
-	/// Draws instanced geometry using a vertex buffer and indirect draw arguments stored in a GPU buffer.
+	/// Draws instanced geometry using indirect draw arguments stored in a GPU buffer.
 	/// </summary>
 	/// <remarks>
 	/// Vertex data is accessed in shader through buffer attribute and SV_VertexID.
 	/// </remarks>
 	/// <param name="material">The material to use for rendering.</param>
 	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
-	/// <param name="bufferOffset">Optional byte offset into the indirect buffer.</param>
+	/// <param name="bufferOffset">Optional element offset into the indirect buffer.</param>
 	/// <param name="attributes">Optional render attributes to apply only for this draw call.</param>
 	/// <param name="primitiveType">The type of primitives to render. Defaults to triangles.</param>
 	public void DrawInstancedIndirect( Material material, GpuBuffer indirectBuffer, uint bufferOffset = 0, RenderAttributes attributes = null, Graphics.PrimitiveType primitiveType = Graphics.PrimitiveType.Triangles )
+		=> DrawInstancedIndirect( material, indirectBuffer, bufferOffset, attributes, primitiveType, 1 );
+
+	/// <summary>
+	/// Draws instanced geometry, executing one or more indirect draw arguments stored in a GPU buffer.
+	/// </summary>
+	/// <remarks>
+	/// Vertex data is accessed in shader through buffer attribute and SV_VertexID.
+	/// </remarks>
+	/// <param name="material">The material to use for rendering.</param>
+	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
+	/// <param name="bufferOffset">Element offset into the indirect buffer.</param>
+	/// <param name="attributes">Render attributes to apply only for this draw call, or null.</param>
+	/// <param name="primitiveType">The type of primitives to render.</param>
+	/// <param name="drawCount">Number of draw argument structs to read and execute.</param>
+	/// <param name="stride">Byte stride between draw argument structs. Use this when your indirect buffer packs extra per-draw userdata. Must be a multiple of 4 and at least the size of the draw argument struct. 0 uses the natural size.</param>
+	public void DrawInstancedIndirect( Material material, GpuBuffer indirectBuffer, uint bufferOffset, RenderAttributes attributes, Graphics.PrimitiveType primitiveType, uint drawCount, uint stride = 0 )
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
-			Graphics.DrawInstancedIndirect( (Material)entry.Object1, (GpuBuffer)entry.Object2, (uint)entry.Data1.x, (RenderAttributes)entry.Object3, (Graphics.PrimitiveType)(int)entry.Data1.y );
+			Graphics.DrawInstancedIndirect( (Material)entry.Object1, (GpuBuffer)entry.Object2, (uint)entry.Data1.x, (RenderAttributes)entry.Object3, (Graphics.PrimitiveType)(int)entry.Data1.y, (uint)entry.Data1.z, (uint)entry.Data1.w );
 		}
 
-		AddEntry( &Execute, new Entry { Object1 = material, Object2 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, 0, 0 ), Object3 = attributes } );
+		AddEntry( &Execute, new Entry { Object1 = material, Object2 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, drawCount, stride ), Object3 = attributes } );
 	}
 
 	/// <summary>
@@ -758,17 +861,33 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	/// <param name="indexBuffer">The GPU buffer containing index data.</param>
 	/// <param name="material">The material to use for rendering.</param>
 	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
-	/// <param name="bufferOffset">Optional byte offset into the indirect buffer.</param>
+	/// <param name="bufferOffset">Optional element offset into the indirect buffer.</param>
 	/// <param name="attributes">Optional render attributes to apply only for this draw call.</param>
 	/// <param name="primitiveType">The type of primitives to render. Defaults to triangles.</param>
 	public void DrawIndexedInstancedIndirect<T>( GpuBuffer<T> vertexBuffer, GpuBuffer indexBuffer, Material material, GpuBuffer indirectBuffer, uint bufferOffset = 0, RenderAttributes attributes = null, Graphics.PrimitiveType primitiveType = Graphics.PrimitiveType.Triangles ) where T : unmanaged
+		=> DrawIndexedInstancedIndirect( vertexBuffer, indexBuffer, material, indirectBuffer, bufferOffset, attributes, primitiveType, 1 );
+
+	/// <summary>
+	/// Draws instanced indexed geometry, executing one or more indirect draw arguments stored in a GPU buffer.
+	/// </summary>
+	/// <typeparam name="T">The vertex type used for vertex layout.</typeparam>
+	/// <param name="vertexBuffer">The GPU buffer containing vertex data.</param>
+	/// <param name="indexBuffer">The GPU buffer containing index data.</param>
+	/// <param name="material">The material to use for rendering.</param>
+	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
+	/// <param name="bufferOffset">Element offset into the indirect buffer.</param>
+	/// <param name="attributes">Render attributes to apply only for this draw call, or null.</param>
+	/// <param name="primitiveType">The type of primitives to render.</param>
+	/// <param name="drawCount">Number of draw argument structs to read and execute.</param>
+	/// <param name="stride">Byte stride between draw argument structs. Use this when your indirect buffer packs extra per-draw userdata. Must be a multiple of 4 and at least the size of the draw argument struct. 0 uses the natural size.</param>
+	public void DrawIndexedInstancedIndirect<T>( GpuBuffer<T> vertexBuffer, GpuBuffer indexBuffer, Material material, GpuBuffer indirectBuffer, uint bufferOffset, RenderAttributes attributes, Graphics.PrimitiveType primitiveType, uint drawCount, uint stride = 0 ) where T : unmanaged
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
-			Graphics.DrawIndexedInstancedIndirect( (GpuBuffer<T>)entry.Object1, (GpuBuffer)entry.Object2, (Material)entry.Object3, (GpuBuffer)entry.Object4, (uint)entry.Data1.x, (RenderAttributes)entry.Object5, (Graphics.PrimitiveType)(int)entry.Data1.y );
+			Graphics.DrawIndexedInstancedIndirect( (GpuBuffer<T>)entry.Object1, (GpuBuffer)entry.Object2, (Material)entry.Object3, (GpuBuffer)entry.Object4, (uint)entry.Data1.x, (RenderAttributes)entry.Object5, (Graphics.PrimitiveType)(int)entry.Data1.y, (uint)entry.Data1.z, (uint)entry.Data1.w );
 		}
 
-		AddEntry( &Execute, new Entry { Object1 = vertexBuffer, Object2 = indexBuffer, Object3 = material, Object4 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, 0, 0 ), Object5 = attributes } );
+		AddEntry( &Execute, new Entry { Object1 = vertexBuffer, Object2 = indexBuffer, Object3 = material, Object4 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, drawCount, stride ), Object5 = attributes } );
 	}
 
 	/// <summary>
@@ -780,17 +899,34 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	/// <param name="indexBuffer">The GPU buffer containing index data.</param>
 	/// <param name="material">The material to use for rendering.</param>
 	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
-	/// <param name="bufferOffset">Optional byte offset into the indirect buffer.</param>
+	/// <param name="bufferOffset">Optional element offset into the indirect buffer.</param>
 	/// <param name="attributes">Optional render attributes to apply only for this draw call.</param>
 	/// <param name="primitiveType">The type of primitives to render. Defaults to triangles.</param>
 	public void DrawIndexedInstancedIndirect( GpuBuffer indexBuffer, Material material, GpuBuffer indirectBuffer, uint bufferOffset = 0, RenderAttributes attributes = null, Graphics.PrimitiveType primitiveType = Graphics.PrimitiveType.Triangles )
+		=> DrawIndexedInstancedIndirect( indexBuffer, material, indirectBuffer, bufferOffset, attributes, primitiveType, 1 );
+
+	/// <summary>
+	/// Draws instanced indexed geometry, executing one or more indirect draw arguments stored in a GPU buffer.
+	/// </summary>
+	/// <remarks>
+	/// Vertex data is accessed in shader through buffer attribute and SV_VertexID.
+	/// </remarks>
+	/// <param name="indexBuffer">The GPU buffer containing index data.</param>
+	/// <param name="material">The material to use for rendering.</param>
+	/// <param name="indirectBuffer">The GPU buffer containing indirect draw arguments.</param>
+	/// <param name="bufferOffset">Element offset into the indirect buffer.</param>
+	/// <param name="attributes">Render attributes to apply only for this draw call, or null.</param>
+	/// <param name="primitiveType">The type of primitives to render.</param>
+	/// <param name="drawCount">Number of draw argument structs to read and execute.</param>
+	/// <param name="stride">Byte stride between draw argument structs. Use this when your indirect buffer packs extra per-draw userdata. Must be a multiple of 4 and at least the size of the draw argument struct. 0 uses the natural size.</param>
+	public void DrawIndexedInstancedIndirect( GpuBuffer indexBuffer, Material material, GpuBuffer indirectBuffer, uint bufferOffset, RenderAttributes attributes, Graphics.PrimitiveType primitiveType, uint drawCount, uint stride = 0 )
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
-			Graphics.DrawIndexedInstancedIndirect( (GpuBuffer)entry.Object1, (Material)entry.Object2, (GpuBuffer)entry.Object3, (uint)entry.Data1.x, (RenderAttributes)entry.Object4, (Graphics.PrimitiveType)(int)entry.Data1.y );
+			Graphics.DrawIndexedInstancedIndirect( (GpuBuffer)entry.Object1, (Material)entry.Object2, (GpuBuffer)entry.Object3, (uint)entry.Data1.x, (RenderAttributes)entry.Object4, (Graphics.PrimitiveType)(int)entry.Data1.y, (uint)entry.Data1.z, (uint)entry.Data1.w );
 		}
 
-		AddEntry( &Execute, new Entry { Object1 = indexBuffer, Object2 = material, Object3 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, 0, 0 ), Object4 = attributes } );
+		AddEntry( &Execute, new Entry { Object1 = indexBuffer, Object2 = material, Object3 = indirectBuffer, Data1 = new Vector4( bufferOffset, (int)primitiveType, drawCount, stride ), Object4 = attributes } );
 	}
 
 	/// <summary>
@@ -863,14 +999,20 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	/// <param name="numMips">Number of mips you want in this texture. You probably don't want this unless you want to generate mips in a second pass.</param>
 	/// <returns>A RenderTarget that is ready to render to.</returns>
 	public RenderTargetHandle GetRenderTarget( string name, int width, int height, ImageFormat colorFormat = ImageFormat.Default, ImageFormat depthFormat = ImageFormat.Default, MultisampleAmount msaa = MultisampleAmount.MultisampleNone, int numMips = 1 )
+		=> GetRenderTarget( name, width, height, colorFormat, depthFormat, msaa, numMips, engineOwned: false );
+
+	/// <summary>
+	/// As above, from the engine's own pool. The UI painter's layers hold menu pixels.
+	/// </summary>
+	internal RenderTargetHandle GetRenderTarget( string name, int width, int height, ImageFormat colorFormat, ImageFormat depthFormat, MultisampleAmount msaa, int numMips, bool engineOwned )
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
-			var temp = Sandbox.RenderTarget.GetTemporary( (int)entry.Data1.x, (int)entry.Data1.y, (ImageFormat)(int)entry.Data1.z, (ImageFormat)(int)entry.Data1.w, (MultisampleAmount)(int)entry.Data2.x, (int)entry.Data2.y, targetName: (string)entry.Object5 );
+			var temp = Sandbox.RenderTarget.GetTemporary( (int)entry.Data1.x, (int)entry.Data1.y, (ImageFormat)(int)entry.Data1.z, (ImageFormat)(int)entry.Data1.w, (MultisampleAmount)(int)entry.Data2.x, (int)entry.Data2.y, (string)entry.Object5, 0, entry.Data2.z != 0 );
 			commandList.state.renderTargets[(string)entry.Object5] = temp;
 		}
 
-		AddEntry( &Execute, new Entry { Object5 = name, Data1 = new Vector4( width, height, (int)colorFormat, (int)depthFormat ), Data2 = new Vector4( (int)msaa, numMips, 0, 0 ) } );
+		AddEntry( &Execute, new Entry { Object5 = name, Data1 = new Vector4( width, height, (int)colorFormat, (int)depthFormat ), Data2 = new Vector4( (int)msaa, numMips, engineOwned ? 1 : 0, 0 ) } );
 		return new RenderTargetHandle { Name = name };
 	}
 
@@ -923,6 +1065,34 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	}
 
 	/// <summary>
+	/// Save the render target and viewport active when this command executes.
+	/// </summary>
+	internal void PushRenderTarget()
+	{
+		static void Execute( ref Entry entry, CommandList commandList )
+		{
+			commandList.state.renderTargetStack.Push( (Graphics.RenderTarget, Graphics.Context.GetViewport()) );
+		}
+
+		AddEntry( &Execute, default );
+	}
+
+	/// <summary>
+	/// Restore the most recently saved render target and viewport.
+	/// </summary>
+	internal void PopRenderTarget()
+	{
+		static void Execute( ref Entry entry, CommandList commandList )
+		{
+			var saved = commandList.state.renderTargetStack.Pop();
+			Graphics.RenderTarget = saved.Target;
+			Graphics.Context.SetViewport( saved.Viewport );
+		}
+
+		AddEntry( &Execute, default );
+	}
+
+	/// <summary>
 	/// Set the current render target. Setting this will bind the render target and change the viewport to match it.
 	/// </summary>
 	public void ClearRenderTarget()
@@ -948,12 +1118,8 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	public void SetGlobal( StringToken token, RenderTargetHandle.ColorIndexRef buffer ) => GlobalAttributes.Set( token, buffer );
 
 	/// <summary>
-	/// Binds the given render target's color texture to a stable, pipeline-level bindless slot
-	/// for this frame. This is how full-screen pipeline resources (ambient occlusion, screen-space
-	/// reflections) are published to the rest of the pipeline: consumers read a fixed descriptor
-	/// binding rather than a per-view render attribute. Because procedural layers build their
-	/// command lists on threaded jobs, writing the result index into the shared frame attributes
-	/// would race - this fixed slot is resolved single-threaded at submit, so it doesn't.
+	/// Publishes the color texture in the current view's pipeline slots.
+	/// Producers fill their slots without changing attributes while other layers record.
 	/// </summary>
 	internal void SetPipelineTexture( PipelineTextureSlot slot, RenderTargetHandle.ColorTextureRef buffer )
 	{
@@ -965,7 +1131,8 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 				return;
 			}
 
-			NativeEngine.CSceneSystem.SetPipelineTextureIndex( (int)entry.Data1.x, target.ColorTarget.Index );
+			var offset = Graphics.Attributes.GetInt( "PipelineTextureOffset" );
+			NativeEngine.CSceneSystem.SetPipelineTextureIndex( offset, (int)entry.Data1.x, target.ColorTarget.Index );
 		}
 
 		// Dont write out of bounds of the pipeline slots
@@ -1029,7 +1196,8 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	public RenderTargetHandle.SizeHandle ViewportSize => new RenderTargetHandle.SizeHandle { Name = "$vp" };
 
 	/// <summary>
-	/// A handle to the viewport size divided by a factor. Useful for dispatching at half or quarter resolution.
+	/// A handle to the viewport size divided by a factor, rounded up so a thread for every <paramref name="divisor"/> pixels
+	/// covers them all. Useful for dispatching at half or quarter resolution.
 	/// </summary>
 	public RenderTargetHandle.SizeHandle ViewportSizeScaled( int divisor ) => new RenderTargetHandle.SizeHandle { Name = "$vp", Divisor = Math.Max( 1, divisor ) };
 
@@ -1086,8 +1254,8 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 
 		if ( divisor > 1 )
 		{
-			result.x = Math.Max( 1, result.x / divisor );
-			result.y = Math.Max( 1, result.y / divisor );
+			result.x = Math.Max( 1, (result.x + divisor - 1) / divisor );
+			result.y = Math.Max( 1, (result.y + divisor - 1) / divisor );
 		}
 
 		return result;
@@ -1124,7 +1292,7 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
-			((Texture)entry.Object1).Clear( new Color( entry.Data1.x, entry.Data1.y, entry.Data1.z, entry.Data1.w ) );
+			Graphics.Context.ClearTexture( ((Texture)entry.Object1).native, new Color( entry.Data1.x, entry.Data1.y, entry.Data1.z, entry.Data1.w ) );
 		}
 
 		AddEntry( &Execute, new Entry { Object1 = texture, Data1 = new Vector4( color.r, color.g, color.b, color.a ) } );
@@ -1145,7 +1313,7 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 				return;
 			}
 
-			target.ColorTarget.Clear( new Color( entry.Data1.x, entry.Data1.y, entry.Data1.z, entry.Data1.w ) );
+			Graphics.Context.ClearTexture( target.ColorTarget.native, new Color( entry.Data1.x, entry.Data1.y, entry.Data1.z, entry.Data1.w ) );
 		}
 
 		AddEntry( &Execute, new Entry { Object5 = handle.ColorTexture.Name, Data1 = new Vector4( color.r, color.g, color.b, color.a ) } );
@@ -1164,6 +1332,38 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 		}
 
 		AddEntry( &Execute, new Entry { Object1 = buffer, Data1 = new Vector4( value, 0, 0, 0 ) } );
+	}
+
+	/// <summary>
+	/// Resets the hidden append/structured-buffer counter of <paramref name="buffer"/> to <paramref name="value"/>.
+	/// </summary>
+	/// <param name="buffer">An <see cref="GpuBuffer.UsageFlags.Append"/> or structured buffer.</param>
+	/// <param name="value">The counter value to set. Defaults to zero.</param>
+	public void SetCounterValue( GpuBuffer buffer, uint value = 0 )
+	{
+		static void Execute( ref Entry entry, CommandList commandList )
+		{
+			((GpuBuffer)entry.Object1).SetCounterValue( (uint)entry.Data1.x );
+		}
+
+		AddEntry( &Execute, new Entry { Object1 = buffer, Data1 = new Vector4( value, 0, 0, 0 ) } );
+	}
+
+	/// <summary>
+	/// Copies the hidden append-buffer counter of <paramref name="buffer"/> into <paramref name="destBuffer"/>.
+	/// Useful for feeding a survivor count into an indirect draw/dispatch argument buffer.
+	/// </summary>
+	/// <param name="buffer">The <see cref="GpuBuffer.UsageFlags.Append"/> buffer to read the counter from.</param>
+	/// <param name="destBuffer">The buffer to write the counter into.</param>
+	/// <param name="destBufferOffset">Byte offset into <paramref name="destBuffer"/> to write at.</param>
+	public void CopyStructureCount( GpuBuffer buffer, GpuBuffer destBuffer, int destBufferOffset = 0 )
+	{
+		static void Execute( ref Entry entry, CommandList commandList )
+		{
+			((GpuBuffer)entry.Object1).CopyStructureCount( (GpuBuffer)entry.Object2, (int)entry.Data1.x );
+		}
+
+		AddEntry( &Execute, new Entry { Object1 = buffer, Object2 = destBuffer, Data1 = new Vector4( destBufferOffset, 0, 0, 0 ) } );
 	}
 
 	/// <summary>
@@ -1367,9 +1567,9 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	}
 
 	/// <summary>
-	/// Sneaky way for extensions to add an action. This creates an allocation, so it should be used sparingly.
+	/// Records an action to execute on the render thread. Cache the delegate to avoid allocations when recording.
 	/// </summary>
-	private void AddAction( Action a )
+	internal void AddAction( Action a )
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
@@ -1411,6 +1611,25 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	}
 
 	/// <summary>
+	/// Generates the mips below <paramref name="initialMip"/>, for when the levels above it were written directly.
+	/// </summary>
+	internal void GenerateMipMaps( RenderTargetHandle handle, Graphics.DownsampleMethod method, int initialMip )
+	{
+		static void Execute( ref Entry entry, CommandList commandList )
+		{
+			if ( !commandList.state.renderTargets.TryGetValue( (string)entry.Object5, out var target ) )
+			{
+				Log.Warning( $"[{commandList.DebugName ?? "CommandList"}] Unknown rt: {(string)entry.Object5}" );
+				return;
+			}
+
+			Graphics.GenerateMipMaps( target.ColorTarget, (Graphics.DownsampleMethod)(int)entry.Data1.x, (int)entry.Data1.y );
+		}
+
+		AddEntry( &Execute, new Entry { Object5 = handle.Name, Data1 = new Vector4( (int)method, initialMip, 0, 0 ) } );
+	}
+
+	/// <summary>
 	/// Generates a mip-map chain for the specified render target.
 	/// This will generate mipmaps for the color texture of the render target.
 	/// </summary>
@@ -1449,33 +1668,22 @@ public sealed unsafe partial class CommandList : IBlowoutGPUDispatchCommand, IBl
 	{
 		// Resolve the TextBlock at entry-add time so we store a class reference instead of
 		// boxing the Scope struct and TextFlag enum into object fields.
-		var tb = TextRendering.GetOrCreateTextBlock( scope, flags, 8096 );
-		if ( tb is null ) return;
+		var tb = TextRendering.GetOrCreateTextBlock( scope, flags );
+		if ( tb is not null ) DrawText( tb, rect, flags, angleDegrees );
+	}
 
+	/// <summary>Draws an already resolved text block, for callers that measured it first.</summary>
+	internal void DrawText( TextRendering.TextBlock block, Rect rect, TextFlag flags, float angleDegrees = 0f )
+	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{
 			var position = new Rect( entry.Data1.x, entry.Data1.y, entry.Data1.z, entry.Data1.w );
-			var flags = (TextFlag)(int)entry.Data2.x;
-			var angle = entry.Data2.y;
-			var tb = (TextRendering.TextBlock)entry.Object1;
-
-			// MakeReady resets TimeSinceUsed, preventing Tick() from evicting this block
-			tb.MakeReady();
-
-			Graphics.Attributes.Set( "Texture", tb.Texture );
-			Graphics.Attributes.Set( "SamplerIndex", SamplerState.GetBindlessIndex( new SamplerState() { Filter = tb.FilterMode } ) );
-
-			var rect = position.Align( tb.Texture.Size, flags );
-
-			if ( angle == 0f )
-				Graphics.DrawQuad( rect.Floor(), Material.UI.Text, Color.White );
-			else
-				Graphics.DrawQuad( rect.Floor(), angle, Material.UI.Text, Color.White );
+			Graphics.DrawText( (TextRendering.TextBlock)entry.Object1, position, (TextFlag)(int)entry.Data2.x, entry.Data2.y );
 		}
 
 		AddEntry( &Execute, new Entry
 		{
-			Object1 = tb,
+			Object1 = block,
 			Data1 = new Vector4( rect.Left, rect.Top, rect.Width, rect.Height ),
 			Data2 = new Vector4( (float)(int)flags, angleDegrees, 0, 0 )
 		} );

@@ -1,8 +1,13 @@
 ﻿using BlowoutTeamSoft.Engine.Interfaces;
 using SkiaSharp;
+using System.Runtime.InteropServices;
 
 namespace Sandbox;
 
+/// <summary>
+/// A CPU image that can be loaded, painted and uploaded to a texture.
+/// </summary>
+[Expose]
 public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 {
 	private SKBitmap _bitmap;
@@ -23,7 +28,8 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 
 	public Vector2 Center => new Vector2( Width, Height ) * 0.5f;
 
-	public bool IsFloatingPoint { get; init; }
+	/// <summary>Whether the backing pixels use half-float RGBA storage.</summary>
+	public bool IsFloatingPoint => GetColorType() == SKColorType.RgbaF16;
 
 	public bool IsValid => _bitmap is not null && _canvas is not null;
 
@@ -36,13 +42,13 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 
 		if ( width > MaxDimension || height > MaxDimension )
 			throw new ArgumentOutOfRangeException( $"Dimensions cannot exceed {MaxDimension}." );
+		_ = checked(width * height * (floatingPoint ? 8 : 4));
 
-		IsFloatingPoint = floatingPoint;
-		var colorType = IsFloatingPoint ? SKColorType.RgbaF16 : SKColorType.Rgba8888;
+		var colorType = floatingPoint ? SKColorType.RgbaF16 : SKColorType.Rgba8888;
 		var info = new SKImageInfo( width, height, colorType, SKAlphaType.Unpremul );
 
 		_bitmap = new SKBitmap( info );
-		_canvas = new SKCanvas( _bitmap );
+		InitializeCanvas();
 	}
 
 	/// <summary>
@@ -50,13 +56,30 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 	/// </summary>
 	internal Bitmap( SKBitmap bitmap )
 	{
-		IsFloatingPoint = bitmap.ColorType == SKColorType.RgbaF16;
+		ArgumentNullException.ThrowIfNull( bitmap );
 		_bitmap = bitmap;
-		_canvas = new SKCanvas( _bitmap );
+		InitializeCanvas();
+	}
+
+	void InitializeCanvas()
+	{
+		try
+		{
+			_ = GetBuffer();
+			_canvas = new SKCanvas( _bitmap );
+		}
+		catch
+		{
+			Dispose();
+			throw;
+		}
 	}
 
 	public void Dispose()
 	{
+		_pen?.Dispose();
+		_pen = default;
+
 		_canvas?.Dispose();
 		_canvas = default;
 
@@ -73,112 +96,103 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 		_canvas.Clear( color.ToSkF() );
 	}
 
+	/// <summary>Imports pixels in this bitmap's format, converting premultiplied input during the copy.</summary>
+	internal unsafe void SetPixelData( ReadOnlySpan<byte> pixels, bool premultiplied )
+	{
+		var destination = GetBuffer();
+		if ( pixels.Length != destination.Length )
+			throw new ArgumentException( "Pixel data must match the bitmap allocation.", nameof( pixels ) );
+		if ( !premultiplied )
+		{
+			pixels.CopyTo( destination );
+			return;
+		}
+
+		fixed ( byte* source = pixels )
+		{
+			using var pixmap = new SKPixmap( _bitmap.Info.WithAlphaType( SKAlphaType.Premul ), (IntPtr)source, _bitmap.RowBytes );
+			if ( !pixmap.ReadPixels( _bitmap.Info, _bitmap.GetPixels(), _bitmap.RowBytes ) )
+				throw new InvalidOperationException( "Could not import premultiplied bitmap pixels." );
+		}
+	}
+
 	/// <summary>
 	/// Retrieves the pixel data of the bitmap as an array of colors.
 	/// </summary>
 	public Color[] GetPixels()
 	{
-		if ( IsFloatingPoint )
+		var buffer = GetBuffer( out var info );
+		if ( info.ColorType == SKColorType.Rgba8888 )
 		{
-			unsafe
-			{
-				int pixelCount = _bitmap.Width * _bitmap.Height;
-				var raw = new Span<Color.Rgba16>( (void*)_bitmap.GetPixels(), pixelCount );
+			if ( info.AlphaType == SKAlphaType.Premul ) return _bitmap.Pixels.Select( p => p.FromSk() ).ToArray();
 
-				// Allocate the final Color array
-				var colors = new Color[pixelCount];
-
-				// Convert each HalfColor to Color
-				for ( int i = 0; i < pixelCount; i++ )
-				{
-					colors[i] = raw[i].ToColor();
-				}
-
-				return colors;
-			}
+			var pixels = MemoryMarshal.Cast<byte, Color32>( buffer );
+			var result = new Color[pixels.Length];
+			for ( int i = 0; i < result.Length; i++ ) result[i] = pixels[i].ToColor();
+			return result;
 		}
-		else
-		{
-			return _bitmap.Pixels.Select( p => p.FromSk() ).ToArray();
-		}
+
+		var raw = MemoryMarshal.Cast<byte, Color.Rgba16>( buffer );
+		var colors = new Color[raw.Length];
+		for ( int i = 0; i < raw.Length; i++ ) colors[i] = raw[i].ToColor();
+		return colors;
 	}
 
-	/// <summary>
-	/// Retrieves the pixel data of the bitmap as an array of colors.
-	/// </summary>
+	/// <summary>Retrieves the pixel data as half-float colors.</summary>
 	public Color.Rgba16[] GetPixels16()
 	{
-		if ( IsFloatingPoint )
-		{
-			unsafe
-			{
-				int pixelCount = _bitmap.Width * _bitmap.Height;
-				var raw = new Span<Color.Rgba16>( (void*)_bitmap.GetPixels(), pixelCount );
-				return raw.ToArray();
-			}
-		}
-		else
-		{
-			return _bitmap.Pixels.Select( p => (Color.Rgba16)p.FromSk() ).ToArray();
-		}
+		var buffer = GetBuffer( out var info );
+		if ( info.ColorType == SKColorType.RgbaF16 ) return MemoryMarshal.Cast<byte, Color.Rgba16>( buffer ).ToArray();
+		if ( info.AlphaType == SKAlphaType.Premul ) return _bitmap.Pixels.Select( p => (Color.Rgba16)p.FromSk() ).ToArray();
+
+		var pixels = MemoryMarshal.Cast<byte, Color32>( buffer );
+		var result = new Color.Rgba16[pixels.Length];
+		for ( int i = 0; i < result.Length; i++ ) result[i] = new Color.Rgba16( pixels[i].ToColor() );
+		return result;
 	}
 
-	/// <summary>
-	/// Retrieves the pixel data of the bitmap as an array of colors.
-	/// </summary>
+	/// <summary>Retrieves the pixel data as 32-bit colors.</summary>
 	public Color32[] GetPixels32()
 	{
-		if ( IsFloatingPoint )
+		var buffer = GetBuffer( out var info );
+		if ( info.ColorType == SKColorType.Rgba8888 )
 		{
-			unsafe
-			{
-				int pixelCount = _bitmap.Width * _bitmap.Height;
-				var raw = new Span<Color.Rgba16>( (void*)_bitmap.GetPixels(), pixelCount );
-
-				// Allocate the final Color array
-				var colors = new Color32[pixelCount];
-
-				// Convert each HalfColor to Color
-				for ( int i = 0; i < pixelCount; i++ )
-				{
-					colors[i] = raw[i].ToColor();
-				}
-
-				return colors;
-			}
+			if ( info.AlphaType == SKAlphaType.Premul ) return _bitmap.Pixels.Select( p => (Color32)p.FromSk() ).ToArray();
+			return MemoryMarshal.Cast<byte, Color32>( buffer ).ToArray();
 		}
-		else
-		{
-			return _bitmap.Pixels.Select( p => (Color32)p.FromSk() ).ToArray();
-		}
+
+		var raw = MemoryMarshal.Cast<byte, Color.Rgba16>( buffer );
+		var colors = new Color32[raw.Length];
+		for ( int i = 0; i < raw.Length; i++ ) colors[i] = raw[i].ToColor();
+		return colors;
 	}
 
 	public void SetPixels( Color[] colors )
 	{
-		if ( colors is null || colors.Length != _bitmap.Width * _bitmap.Height )
-		{
+		var buffer = GetBuffer( out var info );
+		if ( colors is null || colors.Length != checked(info.Width * info.Height) )
 			throw new ArgumentException( "Colors array must match the size of the bitmap." );
-		}
 
-		if ( IsFloatingPoint )
+		if ( info.ColorType == SKColorType.RgbaF16 )
 		{
-			unsafe
+			var raw = MemoryMarshal.Cast<byte, Color.Rgba16>( buffer );
+			for ( int i = 0; i < raw.Length; i++ ) raw[i] = new Color.Rgba16( colors[i] );
+		}
+		else if ( info.AlphaType == SKAlphaType.Unpremul && info.ColorSpace is null )
+		{
+			var pixels = MemoryMarshal.Cast<byte, Color32>( buffer );
+			for ( int i = 0; i < pixels.Length; i++ )
 			{
-				int pixelCount = _bitmap.Width * _bitmap.Height;
-				var rawPixels = new Span<Color.Rgba16>( (void*)_bitmap.GetPixels(), pixelCount );
-				for ( int i = 0; i < pixelCount; i++ )
-				{
-					rawPixels[i] = new Color.Rgba16( colors[i] );
-				}
+				var color = colors[i].ToColor32();
+				// Skia's source blend writes transparent black when alpha rounds to zero.
+				pixels[i] = color.a == 0 ? default : color;
 			}
+			_bitmap.NotifyPixelsChanged();
 		}
 		else
 		{
 			var skColors = new SKColor[colors.Length];
-			for ( int i = 0; i < colors.Length; i++ )
-			{
-				skColors[i] = colors[i].ToSk();
-			}
+			for ( int i = 0; i < colors.Length; i++ ) skColors[i] = colors[i].ToSk();
 			_bitmap.Pixels = skColors;
 		}
 	}
@@ -193,6 +207,8 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 	{
 		AssertBounds( x, y, 1, 1 );
 
+		var buffer = GetBuffer();
+		if ( IsFloatingPoint ) return MemoryMarshal.Cast<byte, Color.Rgba16>( buffer )[checked(y * Width + x)].ToColor();
 		return _bitmap.GetPixel( x, y ).FromSk();
 	}
 
@@ -206,14 +222,10 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 	{
 		AssertBounds( x, y, 1, 1 );
 
-		if ( _bitmap.ColorType == SKColorType.RgbaF16 )
+		var buffer = GetBuffer();
+		if ( IsFloatingPoint )
 		{
-			unsafe
-			{
-				int index = y * _bitmap.Width + x;
-				var rawPixels = new Span<Color.Rgba16>( (void*)_bitmap.GetPixels(), _bitmap.Width * _bitmap.Height );
-				rawPixels[index] = new Color.Rgba16( color );
-			}
+			MemoryMarshal.Cast<byte, Color.Rgba16>( buffer )[checked(y * Width + x)] = new Color.Rgba16( color );
 		}
 		else
 		{
@@ -224,16 +236,45 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 	/// <summary>
 	/// Low level, get a span of the bitmap data.
 	/// </summary>
-	internal unsafe Span<byte> GetBuffer()
+	internal Span<byte> GetBuffer() => GetBuffer( out _ );
+
+	Span<byte> GetBuffer( out SKImageInfo info )
 	{
-		return new Span<byte>( (void*)_bitmap.GetPixels(), ByteCount );
+		ObjectDisposedException.ThrowIf( _bitmap is null, this );
+		info = _bitmap.Info;
+		int bytesPerPixel = info.ColorType switch
+		{
+			SKColorType.Rgba8888 => 4,
+			SKColorType.RgbaF16 => 8,
+			_ => throw new InvalidOperationException( $"Unsupported bitmap pixel format: {info.ColorType}." )
+		};
+
+		int rowBytes = checked(info.Width * bytesPerPixel);
+		int requiredBytes = checked(rowBytes * info.Height);
+		if ( info.Width <= 0 || info.Height <= 0 || _bitmap.RowBytes != rowBytes || _bitmap.GetPixels() == IntPtr.Zero )
+			throw new InvalidOperationException( "Bitmap storage does not match its pixel format and dimensions." );
+
+		var pixels = _bitmap.GetPixelSpan();
+		if ( pixels.Length < requiredBytes )
+			throw new InvalidOperationException( "Bitmap pixel allocation is smaller than its dimensions." );
+		return pixels[..requiredBytes];
 	}
 
-	/// <summary>
-	/// Super low level, get a pointer to the bitmap data.
-	/// </summary>
+	SKColorType GetColorType()
+	{
+		ObjectDisposedException.ThrowIf( _bitmap is null, this );
+		return _bitmap.ColorType switch
+		{
+			SKColorType.Rgba8888 => SKColorType.Rgba8888,
+			SKColorType.RgbaF16 => SKColorType.RgbaF16,
+			_ => throw new InvalidOperationException( $"Unsupported bitmap pixel format: {_bitmap.ColorType}." )
+		};
+	}
+
+	/// <summary>Gets the pointer after validating the backing pixel allocation.</summary>
 	internal unsafe void* GetPointer()
 	{
+		_ = GetBuffer();
 		return (void*)_bitmap.GetPixels();
 	}
 
@@ -247,7 +288,9 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 	/// <param name="height">The height of the region to check.</param>
 	private void AssertBounds( int x, int y, int width, int height )
 	{
-		if ( x < 0 || y < 0 || x + width > _bitmap.Width || y + height > _bitmap.Height )
+		ObjectDisposedException.ThrowIf( !IsValid, this );
+		if ( x < 0 || y < 0 || width < 0 || height < 0 || width > Width || height > Height
+			|| x > Width - width || y > Height - height )
 		{
 			throw new ArgumentOutOfRangeException( nameof( x ), "Specified region is out of bounds." );
 		}
@@ -267,65 +310,26 @@ public sealed partial class Bitmap : IBlowoutBitmap, IDisposable, IValid
 	/// Returns true if this bitmap is completely opaque (no alpha)
 	/// This does a pixel by pixel search, so it's not the fastest.
 	/// </summary>
-	public unsafe bool IsOpaque()
+	public bool IsOpaque()
 	{
-		if ( _bitmap.AlphaType == SKAlphaType.Opaque )
-			return true;
+		var buffer = GetBuffer();
+		if ( _bitmap.AlphaType == SKAlphaType.Opaque ) return true;
 
-		int height = _bitmap.Height;
-		int width = _bitmap.Width;
-		int rowBytes = _bitmap.RowBytes;
-		IntPtr pixels = _bitmap.GetPixels();
-
-		if ( _bitmap.ColorType == SKColorType.RgbaF16 )
+		if ( IsFloatingPoint )
 		{
-			float* ptr = (float*)pixels;
-			bool opaque = true;
-
-			Parallel.For( 0, height, ( y, state ) =>
+			foreach ( var pixel in MemoryMarshal.Cast<byte, Color.Rgba16>( buffer ) )
 			{
-				float* row = ptr + (y * (rowBytes / sizeof( float )));
-
-				for ( int x = 0; x < width; x++ )
-				{
-					float alpha = row[x * 4 + 3]; // Alpha is the 4th channel
-					if ( alpha < 1.0f ) // Check if alpha is not fully opaque
-					{
-						opaque = false;
-						state.Stop(); // Stop all threads
-						return;
-					}
-				}
-			} );
-
-			return opaque;
-
+				if ( (float)pixel.a < 1.0f ) return false;
+			}
 		}
-
-		if ( _bitmap.ColorType == SKColorType.Rgba8888 )
+		else
 		{
-			bool opaque = true;
-
-			Parallel.For( 0, height, ( y, state ) =>
+			for ( int i = 3; i < buffer.Length; i += 4 )
 			{
-				byte* ptr = (byte*)pixels + (y * rowBytes);
-
-				for ( int x = 0; x < width; x++ )
-				{
-					if ( ptr[(x * 4) + 3] != 255 )
-					{
-						opaque = false;
-						state.Stop(); // Stop all threads
-						return;
-					}
-				}
-			} );
-
-			return opaque;
+				if ( buffer[i] != 255 ) return false;
+			}
 		}
-
-		// we can't determin that it's opaque so say it's not
-		return false;
+		return true;
 	}
 
 	unsafe void* IBlowoutBitmap.GetPointer() =>

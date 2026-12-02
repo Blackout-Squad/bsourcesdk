@@ -15,6 +15,11 @@ public static class Application
 	internal static bool IsInitialized { get; private set; }
 
 	/// <summary>
+	/// True while AppSystem.Shutdown is tearing down static resource references and native subsystems.
+	/// </summary>
+	internal static bool IsShuttingDown { get; set; }
+
+	/// <summary>
 	/// Steam AppId of S&amp;box.
 	/// </summary>
 	public static ulong AppId { get; internal set; } = 365670; // dehs: We are using 'Blender' for 'BSource 2' :DDD. So in future we will use our own id.
@@ -35,7 +40,8 @@ public static class Application
 	public static bool IsConsoleApp => IsHeadless;
 
 	/// <summary>
-	/// True if this is a dedicated server
+	/// True if this process is a dedicated server.
+	/// To check if the current game is hosted on a dedicated server, use <seealso cref="Networking.IsDedicatedServer"/> instead.
 	/// </summary>
 	public static bool IsDedicatedServer { get; private set; }
 
@@ -60,6 +66,12 @@ public static class Application
 	/// this to create a deterministic fake SteamId for example.
 	/// </summary>
 	internal static int LocalInstanceId { get; private set; }
+
+	/// <summary>
+	/// Number of engine frames since startup. Increments once at the start of every frame.
+	/// Starts at 1, so a default frame stamp of 0 always reads as a frame that has passed.
+	/// </summary>
+	public static ulong FrameCount { get; internal set; } = 1;
 
 	/// <summary>
 	/// The engine's version string
@@ -132,7 +144,7 @@ public static class Application
 			var split = text.Split( "\n" );
 
 			Version = split[0].Trim();
-			VersionDate = DateTime.ParseExact( split[4], "dd/MM/yyyy HH:mm:ss", null, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal );
+			VersionDate = DateTime.ParseExact( split[4], "dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal );
 		}
 	}
 
@@ -143,19 +155,14 @@ public static class Application
 	internal static Package GamePackage { get; set; }
 
 	/// <summary>
-	/// The currently loaded map package
-	/// </summary>
-	internal static Package MapPackage { get; set; }
-
-	/// <summary>
 	/// The currently loaded game package's ident - if applicable.
 	/// </summary>
 	internal static string GameIdent { get; set; }
 
 	/// <summary>
-	/// The currently loaded map, can be an ident or a path.
+	/// The map the running game launched on, or null if it launched without one.
 	/// </summary>
-	internal static string Map { get; set; }
+	internal static MapReference Map { get; set; }
 
 #if DEBUG
 	public static bool IsDebug => true;
@@ -166,19 +173,19 @@ public static class Application
 #endif
 
 	/// <summary>
-	/// Returns true if the microphone is currently listening
+	/// Returns true if the microphone is currently listening, for voice chat or speech recognition
 	/// </summary>
-	public static bool IsMicrophoneListening => VoiceManager.IsListening;
+	public static bool IsMicrophoneListening => VoiceManager.IsListening || Speech.Recognition.IsListening;
 
 	/// <summary>
 	/// Returns true if the microphone is currently listening and actually hearing/capturing sounds
 	/// </summary>
-	public static bool IsMicrophoneRecording => VoiceManager.IsRecording;
+	public static bool IsMicrophoneRecording => VoiceManager.IsRecording || Speech.Recognition.IsHearingSound;
 
 	/// <summary>
 	/// Is the game window in focus?
 	/// </summary>
-	public static bool IsFocused => NativeEngine.EngineGlobal.IsWindowFocused();
+	public static bool IsFocused => WindowInput.HasMouseFocus();
 
 	internal static bool WantsExit { get; set; }
 
@@ -192,15 +199,20 @@ public static class Application
 
 	internal static void ClearGame()
 	{
+		TextureWebStreaming.ClearPrefetch();
 		GameIdent = default;
 		GamePackage = default;
 		ExceptionCount = default;
-		MapPackage = default;
+		ExceptionThrottle.Clear();
+		Map = default;
+
+		// Cheats, and anything they allowed, shouldn't carry over into the next game
+		ConVarSystem.ResetCheats();
 	}
 
 	public static bool CheatsEnabled
 	{
-		get => ConVarSystem.GetValue( "sv_cheats", "false", true ).ToBool();
+		get => ConVarSystem.GetValue( ConVarSystem.CheatsVariableName, "false", true ).ToBool();
 	}
 
 	/// <summary>
@@ -217,19 +229,14 @@ public static class Application
 	}
 
 	/// <summary>
-	/// Gets the active scene. This could be in the menu system, or in the game. This is provided
-	/// for internal engine, and should never be accessible to the user code.
+	/// Gets the active scene - the game's, as the menu has none of its own. This is provided for internal engine, and
+	/// should never be accessible to the user code.
 	/// </summary>
 	internal static Scene GetActiveScene()
 	{
 		if ( IGameInstance.Current?.Scene is Scene gameScene && gameScene.IsValid() )
 		{
 			return gameScene;
-		}
-
-		if ( IMenuDll.Current?.Scene is Scene menuScene && menuScene.IsValid() )
-		{
-			return menuScene;
 		}
 
 		return null;
@@ -248,12 +255,12 @@ public static class Application
 
 		if ( GamePackage is { } game )
 		{
-			Log.Info( $"Game: {game.GetIdent( false, true )} ({game.Revision?.Created})" );
+			Log.Info( $"Game: {game.GetVersionedIdent()} ({game.Revision?.Created})" );
 		}
 
-		if ( MapPackage is { } map )
+		if ( Map is { } map )
 		{
-			Log.Info( $"Map: {map.GetIdent( false, true )} ({map.Revision?.Created})" );
+			Log.Info( $"Map: {map.Title ?? map.Text} ({map.Text})" );
 		}
 	}
 }

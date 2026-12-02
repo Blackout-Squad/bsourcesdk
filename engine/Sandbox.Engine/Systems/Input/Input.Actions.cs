@@ -48,7 +48,17 @@ public static partial class Input
 	/// <returns></returns>
 	internal static int GetActionIndex( string actionName )
 	{
-		return InputActions?.FindIndex( x => string.Equals( x.Name, actionName, StringComparison.OrdinalIgnoreCase ) ) ?? -1;
+		// Plain loop: a FindIndex lambda would capture actionName and allocate on every Down/Pressed/Released
+		var actions = InputActions;
+		if ( actions is null ) return -1;
+
+		for ( int i = 0; i < actions.Count; i++ )
+		{
+			if ( string.Equals( actions[i].Name, actionName, StringComparison.OrdinalIgnoreCase ) )
+				return i;
+		}
+
+		return -1;
 	}
 
 	/// <inheritdoc cref="GetActionIndex(string)"/>
@@ -131,11 +141,21 @@ public static partial class Input
 	/// <inheritdoc cref="SetAction(int, bool)"/>
 	public static void SetAction( string action, bool down ) => SetAction( GetActionIndex( action ), down );
 
+	/// <inheritdoc cref="SetLastAction(int, bool)"/>
+	public static void SetLastAction( string action, bool down ) => SetLastAction( GetActionIndex( action ), down );
+
 	/// <summary>
 	/// Remove this action, so it's no longer being pressed.
 	/// </summary>
 	/// <param name="action"></param>
-	public static void Clear( string action ) => SetAction( action, false );
+	public static void Clear( string action )
+	{
+		var index = GetActionIndex( action );
+		if ( index == -1 ) return;
+
+		SetAction( index, false );
+		NetworkContext.PendingNetworkActions &= ~(1UL << index);
+	}
 
 	/// <summary>
 	/// Clears the current input actions, so that none of them are active.
@@ -144,21 +164,15 @@ public static partial class Input
 	{
 		Actions = default;
 		LastActions = default;
+		CurrentContext.ActionsCleared = ulong.MaxValue;
+		NetworkContext.PendingNetworkActions = 0;
 	}
 
 	/// <summary>
 	/// Clears the current input actions, so that none of them are active. Unlike ClearActions
 	/// this will unpress the buttons, so they won't be active again until they're pressed again.
 	/// </summary>
-	public static void ReleaseActions()
-	{
-		foreach ( var e in Contexts )
-		{
-			e.ActionsCurrent = default;
-			e.ActionsPrevious = default;
-			e.AccumActionsPressed = default;
-		}
-	}
+	public static void ReleaseActions() => ReleaseActions( ulong.MaxValue );
 
 	/// <summary>
 	/// Releases the action, and it won't be active again until it's pressed again.
@@ -166,12 +180,18 @@ public static partial class Input
 	public static void ReleaseAction( string name )
 	{
 		var index = GetActionIndex( name );
+		if ( index >= 0 )
+			ReleaseActions( 1UL << index );
+	}
 
+	private static void ReleaseActions( ulong mask )
+	{
 		foreach ( var e in Contexts )
 		{
-			e.ActionsCurrent &= ~(1UL << index);
-			e.ActionsPrevious &= ~(1UL << index);
-			e.AccumActionsPressed &= ~(1UL << index);
+			e.ActionsCurrent &= ~mask;
+			e.ActionsPrevious &= ~mask;
+			e.AccumActionsPressed &= ~mask;
+			e.PendingNetworkActions &= ~mask;
 		}
 	}
 
@@ -182,13 +202,46 @@ public static partial class Input
 	/// <param name="down"></param>
 	internal static void SetAction( int index, bool down )
 	{
-		if ( down ) Actions |= 1UL << index;
-		else Actions &= ~(1UL << index);
+		if ( index == -1 ) return;
+
+		var mask = 1UL << index;
+
+		if ( down )
+		{
+			Actions |= mask;
+			CurrentContext.ActionsCleared &= ~mask;
+
+			// Game-set actions last for this context, but their press must survive until the next send.
+			NetworkContext.PendingNetworkActions |= mask;
+		}
+		else
+		{
+			Actions &= ~mask;
+			CurrentContext.ActionsCleared |= mask;
+		}
+	}
+
+	/// <summary>
+	/// Activates / Deactivates the previous action when building input.
+	/// </summary>
+	/// <param name="index"></param>
+	/// <param name="down"></param>
+	internal static void SetLastAction( int index, bool down )
+	{
+		if ( down ) LastActions |= 1UL << index;
+		else LastActions &= ~(1UL << index);
 	}
 
 	static InputAction FindInputActionByName( string action )
 	{
-		return InputActions?.FirstOrDefault( x => string.Equals( x.Name, action, StringComparison.OrdinalIgnoreCase ) );
+		// A loop: every key press and release looks actions up, and a predicate capturing the name allocated each time
+		if ( InputActions is not { } actions ) return null;
+		foreach ( var x in actions )
+		{
+			if ( string.Equals( x.Name, action, StringComparison.OrdinalIgnoreCase ) ) return x;
+		}
+
+		return null;
 	}
 
 	static HashSet<string> activeButtons = new HashSet<string>();
@@ -205,9 +258,31 @@ public static partial class Input
 	/// </summary>
 	internal static void OnButton( ButtonCode code, string button, bool down )
 	{
+		foreach ( var context in Contexts )
+		{
+			if ( down )
+			{
+				context.AccumKeysPressed.Add( code );
+				context.AccumKeysReleased.Remove( code );
+			}
+			else
+			{
+				context.AccumKeysReleased.Add( code );
+			}
+		}
+
 		if ( InputActions == null )
 		{
 			activeButtons.Clear();
+			return;
+		}
+
+		if ( down )
+		{
+			activeButtons.Add( button );
+		}
+		else if ( !activeButtons.Remove( button ) )
+		{
 			return;
 		}
 
@@ -216,27 +291,6 @@ public static partial class Input
 		if ( string.IsNullOrEmpty( loadedGame ) ) loadedGame = "common";
 
 		var collection = InputBinds.FindCollection( loadedGame );
-
-		if ( down )
-		{
-			activeButtons.Add( button );
-
-			foreach ( var e in Contexts )
-			{
-				e.AccumKeysPressed.Add( code );
-			}
-		}
-		else
-		{
-			foreach ( var e in Contexts )
-			{
-				e.AccumKeysReleased.Add( code );
-			}
-
-			// remove it but if it wasn't even active, ignore it
-			if ( !activeButtons.Remove( button ) )
-				return;
-		}
 
 		UsingController = false;
 
@@ -259,27 +313,12 @@ public static partial class Input
 			if ( !down && bind.Test( button, activeButtons ) )
 				continue;
 
-			var i = GetActionIndex( action );
+			var mask = 1UL << GetActionIndex( action );
 
-			if ( down )
+			foreach ( var context in Contexts )
 			{
-				foreach ( var e in Contexts )
-				{
-					if ( IsControllerContext( e ) )
-						continue;
-
-					e.AccumActionsPressed |= 1UL << i;
-				}
-			}
-			else
-			{
-				foreach ( var e in Contexts )
-				{
-					if ( IsControllerContext( e ) )
-						continue;
-
-					e.AccumActionsReleased |= 1UL << i;
-				}
+				if ( !IsControllerContext( context ) )
+					context.AccumulateAction( mask, down );
 			}
 
 			OnAnyKey?.Invoke( new BlowoutInputKey( action.Name, default, default ) );
@@ -299,7 +338,7 @@ public static partial class Input
 	{
 		if ( !down ) return;
 
-		var binding = g_pInputService.GetBinding( code );
+		var binding = Sandbox.Engine.KeyBindings.GetBinding( code );
 		if ( string.IsNullOrEmpty( binding ) ) return;
 
 		ConVarSystem.Run( $"{binding}\n" );
@@ -310,7 +349,13 @@ public static partial class Input
 	/// </summary>
 	private static bool IsControllerContext( Context context )
 	{
-		return Controller.All.Any( c => c.InputContext == context );
+		// Not Any - the predicate would capture context and allocate a closure every call.
+		foreach ( var c in Controller.All )
+		{
+			if ( c.InputContext == context ) return true;
+		}
+
+		return false;
 	}
 
 	internal static InputSettings InputSettings { get; set; }

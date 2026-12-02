@@ -1,6 +1,7 @@
 using BlowoutTeamSoft.Engine.Enums.Rendering;
 using BlowoutTeamSoft.Reflection;
 using NativeEngine;
+using Sandbox.Engine;
 using System.Runtime.CompilerServices;
 
 namespace Sandbox;
@@ -10,8 +11,34 @@ namespace Sandbox;
 /// kids are using in your crazy future computers. Whatever it is I'm sure
 /// it isn't fungible and everyone has free money and no-one has to ever work.
 /// </summary>
+[Expose]
 public static partial class Graphics
 {
+	/// <summary>
+	/// Whether the initialized renderer supports GPU operations. False before initialization,
+	/// after shutdown, and when using the empty renderer.
+	/// </summary>
+	public static bool IsAvailable { get; private set; }
+
+	internal static void Initialize()
+	{
+		IsAvailable = g_pRenderDevice.GetRenderDeviceAPI() != RenderDeviceAPI_t.RENDER_DEVICE_API_EMPTY;
+
+		_mipMapGeneratorShader = IsAvailable ? new ComputeShader( "downsample_cs" ) : null;
+		_spdShader = IsAvailable ? new ComputeShader( "downsample_spd" ) : null;
+
+		if ( IsAvailable )
+			Cmaa2Renderer.Initialize();
+	}
+
+	internal static void Shutdown()
+	{
+		Cmaa2Renderer.Shutdown();
+		IsAvailable = false;
+		_mipMapGeneratorShader = null;
+		_spdShader = null;
+	}
+
 	public enum PrimitiveType
 	{
 		Points = NativeEngine.RenderPrimitiveType.RENDER_PRIM_POINTS,
@@ -55,8 +82,7 @@ public static partial class Graphics
 	{
 		public bool active;
 		public IRenderContext renderContext;
-		public ISceneLayer sceneLayer;
-		public ISceneView sceneView;
+		public IFrameView view;
 		public SceneLayerType layerType;
 		public RenderAttributes attributes;
 		internal SceneSystemPerFrameStats_t stats;
@@ -66,14 +92,37 @@ public static partial class Graphics
 		internal RenderTarget renderTarget;
 		internal float defaultMinZ;
 		internal float defaultMaxZ;
+		internal bool computeQueue;
 	}
 
 	[ThreadStatic]
 	private static RenderState _state;
 
+	/// <summary>
+	/// Wait for the scene's render jobs. The calling thread runs jobs while it waits, so the wait goes without a
+	/// sync context: a job's contended lock would otherwise pump the main thread's queue, and a continuation that
+	/// syncs the resource system waits for rendering from inside the job it interrupted.
+	/// </summary>
+	internal static void WaitForRenderingToComplete()
+	{
+		var syncContext = System.Threading.SynchronizationContext.Current;
+		try
+		{
+			System.Threading.SynchronizationContext.SetSynchronizationContext( null );
+			CSceneSystem.WaitForRenderingToComplete();
+		}
+		finally
+		{
+			System.Threading.SynchronizationContext.SetSynchronizationContext( syncContext );
+		}
+	}
+
 	internal static IRenderContext Context => _state.renderContext;
-	internal static ISceneLayer SceneLayer => _state.sceneLayer;
-	internal static ISceneView SceneView => _state.sceneView;
+
+	/// <summary>
+	/// Whether the block records into an async compute context: compute and copies only.
+	/// </summary>
+	internal static bool OnComputeQueue => _state.computeQueue;
 	internal static ImageFormat IdealColorFormat => _state.colorFormat;
 	internal static MultisampleAmount IdealMsaaLevel => _state.msaaLevel;
 	internal static SceneSystemPerFrameStats_t Stats => _state.stats;
@@ -129,7 +178,7 @@ public static partial class Graphics
 	{
 		get
 		{
-			if ( Application.IsHeadless ) return 0;
+			if ( !Graphics.IsAvailable ) return 0;
 			g_pRenderDevice.GetVideoMemoryInfo( out var budget, out _, out _ );
 			return budget;
 		}
@@ -143,7 +192,7 @@ public static partial class Graphics
 	{
 		get
 		{
-			if ( Application.IsHeadless ) return 0;
+			if ( !Graphics.IsAvailable ) return 0;
 			g_pRenderDevice.GetVideoMemoryInfo( out _, out _, out var rsUsage );
 			return rsUsage;
 		}
@@ -153,7 +202,7 @@ public static partial class Graphics
 	/// <summary>
 	/// The field of view of the currently rendering camera view, in degrees.
 	/// </summary>
-	public static float FieldOfView => _state.sceneView.GetFrustum().GetCameraFOV();
+	public static float FieldOfView => ViewFrustum.GetCameraFOV();
 
 	/// <summary>
 	/// The frustum of the currently rendering camera view.
@@ -164,10 +213,9 @@ public static partial class Graphics
 		{
 			AssertRenderBlock();
 
-			var cf = _state.sceneView.GetFrustum();
+			var cf = ViewFrustum;
 
-			// Extract planes from native CFrustum
-			// Plane indices: RIGHT=0, LEFT=1, TOP=2, BOTTOM=3, NEAR=4, FAR=5
+			// Native planes are camera-relative.
 			cf.GetPlane( 0, out var rn, out var rd );
 			cf.GetPlane( 1, out var ln, out var ld );
 			cf.GetPlane( 2, out var tn, out var td );
@@ -175,13 +223,14 @@ public static partial class Graphics
 			cf.GetPlane( 4, out var nn, out var nd );
 			cf.GetPlane( 5, out var fn, out var fd );
 
+			var origin = cf.GetCameraPosition();
 			return new Frustum(
-				right: new Plane( ln, ld ),
-				left: new Plane( ln, rd ),
-				top: new Plane( tn, td ),
-				bottom: new Plane( bn, bd ),
-				near: new Plane( nn, nd ),
-				far: new Plane( fn, fd )
+				right: new Plane( rn, rd + origin.Dot( rn ) ),
+				left: new Plane( ln, ld + origin.Dot( ln ) ),
+				top: new Plane( tn, td + origin.Dot( tn ) ),
+				bottom: new Plane( bn, bd + origin.Dot( bn ) ),
+				near: new Plane( nn, nd + origin.Dot( nn ) ),
+				far: new Plane( fn, fd + origin.Dot( fn ) )
 			);
 		}
 	}
@@ -214,6 +263,69 @@ public static partial class Graphics
 	internal ref struct Scope
 	{
 		RenderState _previous;
+		bool standalone;
+		IRenderContext _context;
+		RenderAttributes _attributes;
+
+		/// <summary>
+		/// Begins rendering with no scene view: a fresh render context and attributes with the frame's bindless
+		/// texture set bound, as CSceneSystem::InitializeRenderAttributes does for a view. Disposal submits the context.
+		/// </summary>
+		internal static Scope Create()
+		{
+			ThreadSafe.AssertIsMainThread();
+
+			if ( !IsAvailable )
+				throw new InvalidOperationException( "Graphics is unavailable." );
+
+			if ( IsActive || CSceneSystem.IsRenderingBusy() )
+				throw new InvalidOperationException(
+					"Standalone rendering cannot overlap another render scope or scene recording." );
+
+			// The global descriptor ring relies on present throttling. Standalone
+			// submissions must finish previous GPU work before reusing a slot.
+			g_pRenderDevice.ForceFlushGPU( default );
+
+			var context = g_pRenderDevice.CreateRenderContext( 0 );
+			var attributes = new RenderAttributes();
+			attributes.Get().SetGlobalBindlessDescriptorSet();
+
+			var scope = new Scope { _previous = _state, standalone = true, _context = context, _attributes = attributes };
+			_state = new RenderState { active = true, renderContext = context, attributes = attributes };
+			return scope;
+		}
+
+		/// <summary>The standalone render context, or default inside a scene view.</summary>
+		internal IRenderContext Context => _context;
+
+		/// <summary>The standalone attributes, or null inside a scene view.</summary>
+		internal RenderAttributes Attributes => _attributes;
+
+		/// <summary>
+		/// A render block over a managed frame (<see cref="ManagedView"/>): <paramref name="context"/> is recording it, and
+		/// its own attributes are the block's, as a native view's are - draws fall back to them for what they don't set.
+		/// The view's targets are bound.
+		/// </summary>
+		internal Scope( IRenderContext context, ManagedView view )
+		{
+			_previous = _state;
+			_state = new RenderState
+			{
+				active = true,
+				renderContext = context,
+				view = view,
+				layerType = view.LayerType,
+				colorFormat = view.ColorFormat,
+				msaaLevel = view.Msaa,
+				cameraTransform = new Transform( view.Frustum.GetCameraPosition(), view.Frustum.GetCameraAngles() ),
+				computeQueue = view.ComputeQueue,
+			};
+
+			_state.attributes = ObjectPool<RenderAttributes>.Get();
+			_state.attributes.Set( context.GetAttributesPtrForModify() );
+
+			view.Bind( context );
+		}
 
 		public Scope( in ManagedRenderSetup_t setup )
 		{
@@ -224,14 +336,14 @@ public static partial class Graphics
 			var frustum = setup.sceneView.GetFrustum();
 
 			_state.active = true;
-			_state.sceneLayer = setup.sceneLayer;
-			_state.sceneView = setup.sceneView;
+			_state.view = NativeFrameView.Get( setup.sceneView, setup.sceneLayer );
 			_state.renderContext = setup.renderContext;
 			_state.layerType = setup.sceneLayer.LayerEnum;
 			_state.colorFormat = setup.colorImageFormat;
 			_state.msaaLevel = setup.msaaLevel.FromEngine();
 			_state.cameraTransform = new Transform( frustum.GetCameraPosition(), frustum.GetCameraAngles() );
 			_state.stats = setup.stats;
+			_state.computeQueue = (setup.sceneLayer.m_nLayerFlags & Rendering.LayerFlags.AsyncComputeContext) != 0;
 
 			_state.attributes = ObjectPool<RenderAttributes>.Get();
 			_state.attributes.Set( setup.renderContext.GetAttributesPtrForModify() );
@@ -239,11 +351,35 @@ public static partial class Graphics
 
 		public void Dispose()
 		{
+			if ( standalone )
+			{
+				try
+				{
+					g_pRenderDevice.BeginSubmittingDisplayLists();
+					_context.Submit();
+				}
+				finally
+				{
+					try
+					{
+						g_pRenderDevice.ReleaseRenderContext( _context );
+						_attributes.Clear();
+					}
+					finally
+					{
+						_state = _previous;
+					}
+				}
+				return;
+			}
+
 			if ( _state.attributes is not null )
 			{
 				_state.attributes.Set( default( CRenderAttributes ) );
 				ObjectPool<RenderAttributes>.Return( _state.attributes );
 			}
+
+			if ( _state.view is NativeFrameView native ) native.Return();
 
 			_state = _previous;
 
@@ -257,6 +393,18 @@ public static partial class Graphics
 				grabbedTextures.Clear();
 			}
 		}
+	}
+
+	/// <summary>Uses private attributes for a drawing pass, preserving its caller's attributes.</summary>
+	internal readonly ref struct AttributeScope
+	{
+		readonly RenderAttributes previous;
+		internal AttributeScope( RenderAttributes attributes )
+		{
+			previous = _state.attributes;
+			_state.attributes = attributes;
+		}
+		public void Dispose() => _state.attributes = previous;
 	}
 
 	[MethodImpl( MethodImplOptions.AggressiveInlining )]
@@ -276,13 +424,26 @@ public static partial class Graphics
 		Assert.NotNull( targetAttributes );
 		Assert.IsValid( obj );
 
-		NativeEngine.CSceneSystem.SetupPerObjectLighting( targetAttributes.Get(), obj, SceneLayer );
+		if ( _state.view is { } view )
+		{
+			view.SetupLighting( obj, targetAttributes );
+			return;
+		}
+
+		// A standalone block has no layer to light from
+		NativeEngine.CSceneSystem.SetupPerObjectLighting( targetAttributes.Get(), obj, default );
 	}
 
 	/// <summary>
 	/// Grabs the current viewport's color texture and stores it in targetName on renderAttributes.
 	/// </summary>
 	public static RenderTarget GrabFrameTexture( string targetName = "FrameTexture", RenderAttributes renderAttributes = null, DownsampleMethod downsampleMethod = DownsampleMethod.None, int maxMips = 0 )
+		=> GrabFrameTexture( targetName, renderAttributes, downsampleMethod, maxMips, engineOwned: false );
+
+	/// <summary>
+	/// As above, with <paramref name="engineOwned"/> taking the copy from the engine's own pool, for grabs of the menu UI.
+	/// </summary>
+	internal static RenderTarget GrabFrameTexture( string targetName, RenderAttributes renderAttributes, DownsampleMethod downsampleMethod, int maxMips, bool engineOwned )
 	{
 		renderAttributes ??= Attributes;
 
@@ -297,7 +458,9 @@ public static partial class Graphics
 		}
 
 		// Grab a new one - which may very well be the one we just returned
-		var frameTexture = RenderTarget.GetTemporary( 1, ImageFormat.Default, ImageFormat.None, msaa: MultisampleAmount.MultisampleNone, numMips: numMips, targetName );
+		var frameTexture = engineOwned
+			? RenderTarget.GetEngineTemporary( 1, ImageFormat.Default, ImageFormat.None, MultisampleAmount.MultisampleNone, numMips, targetName )
+			: RenderTarget.GetTemporary( 1, ImageFormat.Default, ImageFormat.None, msaa: MultisampleAmount.MultisampleNone, numMips: numMips, targetName );
 
 		RenderTools.ResolveFrameBuffer( Context, frameTexture.ColorTarget.native, Viewport );
 
@@ -355,6 +518,10 @@ public static partial class Graphics
 			if ( _state.renderTarget == value )
 				return;
 
+			var view = _state.view;
+			if ( view is null && (value?.ColorTarget is null || value.DepthTarget is not null) )
+				throw new InvalidOperationException( "Standalone rendering requires a color target without a depth target." );
+
 			// Going from default render target to custom render target
 			if ( _state.renderTarget == null )
 			{
@@ -369,17 +536,19 @@ public static partial class Graphics
 			// Resetting to default render target
 			if ( _state.renderTarget == null )
 			{
-				// alex: if we don't restore min/max Z values properly when setting back to
-				// the default render target, we get a lot of weird depth issues.
-				// This mainly only applies to things like worldpanels when we render filtered
-				// elements, but could probably happen in other places too?
-				var viewport = new RenderViewport( SceneLayer.m_viewport.Rect, _state.defaultMinZ, _state.defaultMaxZ );
-				Context.SetViewport( viewport );
-				Context.RestoreRenderTargets( SceneLayer );
+				view?.RestoreTargets( Context, _state.defaultMinZ, _state.defaultMaxZ );
 				return;
 			}
 
-			Context.BindRenderTargets( _state.renderTarget.ColorTarget?.native ?? default, _state.renderTarget.DepthTarget?.native ?? default, SceneLayer );
+			if ( view is not null )
+			{
+				view.BindTarget( Context, _state.renderTarget );
+			}
+			else
+			{
+				_state.colorFormat = _state.renderTarget.ColorTarget.ImageFormat;
+				Context.BindRenderTargets( _state.renderTarget.ColorTarget.native );
+			}
 			Viewport = new Rect( 0, 0, _state.renderTarget.Width, _state.renderTarget.Height );
 		}
 	}
@@ -476,7 +645,7 @@ public static partial class Graphics
 	/// </summary>
 	public static void FlushGPU()
 	{
-		if ( Application.IsHeadless )
+		if ( !Graphics.IsAvailable )
 			return;
 
 		g_pRenderDevice.ForceFlushGPU( default );

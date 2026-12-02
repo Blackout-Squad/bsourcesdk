@@ -20,14 +20,14 @@ public partial class Mixer
 		ThreadSafe.AssertIsMainThread();
 		var old = _processorList;
 		_processorList = [];
-		foreach ( var p in old ) p.OnRemovedInternal();
+		foreach ( var p in old ) MixingThread.QueueProcessorRemoval( p );
 	}
 
 	public void RemoveProcessor( AudioProcessor ap )
 	{
 		ThreadSafe.AssertIsMainThread();
-		ap.OnRemovedInternal();
 		_processorList = [.. _processorList.Where( p => p != ap )];
+		MixingThread.QueueProcessorRemoval( ap );
 	}
 
 	[Hide]
@@ -37,14 +37,15 @@ public partial class Mixer
 
 	public T GetProcessor<T>() where T : AudioProcessor => _processorList.OfType<T>().FirstOrDefault();
 
-	static readonly Superluminal _processors = new Superluminal( "ApplyProcessors", "#4d5e73" );
+	static readonly ProfileScope _processors = new( "Audio.ApplyProcessors" );
 
 	// Instance field: each Mixer has its own processor scratch buffer.
 	// Previously static, which was a data race when multiple mixers ran on the mix thread.
 	MultiChannelBuffer _processorBuffer;
 
 	/// <summary>
-	/// Actually apply the processors to the output buffer
+	/// Apply the processors in place to each per-listener buffer. These include everything our
+	/// children mixed in, so a mixer's processors cover its whole subtree.
 	/// </summary>
 	void ApplyProcessors()
 	{
@@ -57,6 +58,8 @@ public partial class Mixer
 			foreach ( var processor in processors )
 				processor.RemoveListeners( _snapshot.RemovedListeners );
 		}
+
+		if ( processors.Count == 0 ) return;
 
 		foreach ( var listener in _usedListeners )
 		{
@@ -78,8 +81,6 @@ public partial class Mixer
 			}
 
 			ApplyProcessors( processors, targetBuffer, listener, mixTransform );
-
-			_outputBuffer.MixFrom( targetBuffer, 1.0f );
 		}
 	}
 

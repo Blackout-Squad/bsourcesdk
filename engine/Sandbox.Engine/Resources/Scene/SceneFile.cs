@@ -20,7 +20,7 @@ public partial class SceneFile : GameResource
 		if ( existing is not null )
 			return existing;
 
-		if ( Mounting.Directory.TryLoad( path, Mounting.ResourceType.Scene, out var mounted ) && mounted is SceneFile sf )
+		if ( Mounting.Directory.TryLoad( path, out var mounted ) && mounted is SceneFile sf )
 			return sf;
 
 		return null;
@@ -33,6 +33,16 @@ public partial class SceneFile : GameResource
 	public JsonObject SceneProperties { get; set; }
 
 	public override int ResourceVersion => 3;
+
+	/// <summary>
+	/// Called when this scene file is destroyed, lets a mount release what it built the scene with.
+	/// </summary>
+	internal Action OnDestroyed;
+
+	protected override void OnDestroy()
+	{
+		OnDestroyed?.Invoke();
+	}
 
 	[Hide, JsonIgnore]
 	protected override Type ActionGraphTargetType => null;

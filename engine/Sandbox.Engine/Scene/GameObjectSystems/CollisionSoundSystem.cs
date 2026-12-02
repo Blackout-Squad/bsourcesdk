@@ -5,7 +5,7 @@
 /// unnesssary sounds playing, when they're going to be making the same sound anyway.
 /// </summary>
 [Expose]
-public sealed class CollisionSoundSystem : GameObjectSystem<CollisionSoundSystem>, ISceneCollisionEvents
+public sealed partial class CollisionSoundSystem : GameObjectSystem<CollisionSoundSystem>, ISceneCollisionEvents, IScenePhysicsEvents
 {
 	record struct PendingSound( Surface Surface, Vector3 Position, float Speed, bool Networked );
 
@@ -14,6 +14,7 @@ public sealed class CollisionSoundSystem : GameObjectSystem<CollisionSoundSystem
 	public CollisionSoundSystem( Scene scene ) : base( scene )
 	{
 		Listen( Stage.FinishUpdate, 100, ProcessQueue, "CollisionSoundSystem Queue" );
+		Listen( Stage.FinishUpdate, 110, UpdateFriction, "CollisionSoundSystem Friction" );
 	}
 
 	/// <summary>
@@ -52,7 +53,7 @@ public sealed class CollisionSoundSystem : GameObjectSystem<CollisionSoundSystem
 		if ( surface is null ) return;
 
 		// If we have more than 4, remove any that are slower/less significant
-		if ( Pending.Count > 4 && Pending.RemoveAll( x => x.Speed < speed ) == 0 )
+		if ( Pending.Count > 4 && RemoveSlowerThan( speed ) == 0 )
 			return;
 
 		// check for redundancies
@@ -66,6 +67,20 @@ public sealed class CollisionSoundSystem : GameObjectSystem<CollisionSoundSystem
 		}
 
 		Pending.Add( new PendingSound( surface, position, speed, networked ) );
+	}
+
+	int RemoveSlowerThan( float speed )
+	{
+		var kept = 0;
+		for ( int i = 0; i < Pending.Count; i++ )
+		{
+			if ( Pending[i].Speed < speed ) continue;
+			Pending[kept++] = Pending[i];
+		}
+
+		var removed = Pending.Count - kept;
+		Pending.RemoveRange( kept, removed );
+		return removed;
 	}
 
 	public void AddShapeCollision( PhysicsShape shape, Surface surface, in PhysicsContact contact, bool networked )
@@ -109,5 +124,11 @@ public sealed class CollisionSoundSystem : GameObjectSystem<CollisionSoundSystem
 		if ( surface == null ) return;
 
 		surface.PlayCollisionSound( pos, speed );
+	}
+
+	public override void Dispose()
+	{
+		DisposeFriction();
+		base.Dispose();
 	}
 }

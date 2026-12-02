@@ -49,6 +49,8 @@ partial class VertexTool
 		private readonly List<MeshComponent> _components;
 		readonly VertexTool _tool;
 		readonly ControlWidget _distanceControl;
+		IconButton _connectButton;
+		string _connectToolTip;
 
 		public VertexSelectionWidget( SerializedObject so, VertexTool tool ) : base()
 		{
@@ -69,6 +71,9 @@ partial class VertexTool
 			_vertexGroups = _vertices.GroupBy( x => x.Component ).ToList();
 			_components = _vertexGroups.Select( x => x.Key ).ToList();
 
+			this.AddPivotGroup( tool );
+			this.AddPivotButtons( tool, _vertices.Length > 0 );
+
 			{
 				var group = AddGroup( "Merge" );
 				{
@@ -80,7 +85,7 @@ partial class VertexTool
 					var row = new Widget { Layout = Layout.Row() };
 					row.Layout.Spacing = 4;
 
-					CreateButton( "Merge", "merge", "mesh.merge", Merge, _vertices.Length > 1, row.Layout );
+					CreateButton( "Merge", "meshtools/vertex_tools/merge.png", "mesh.merge", Merge, _vertices.Length > 1, row.Layout );
 
 					var distance = new FloatControlWidget( toolSo.GetProperty( nameof( MergeDistance ) ) );
 					distance.FixedHeight = Theme.ControlHeight;
@@ -103,12 +108,14 @@ partial class VertexTool
 					var row = new Widget { Layout = Layout.Row() };
 					row.Layout.Spacing = 4;
 
-					CreateButton( "Connect", "link", "mesh.connect", Connect, _vertices.Length > 1, row.Layout );
-					CreateButton( "Bevel", "rounded_corner", "mesh.bevel", Bevel, _vertices.Length > 0, row.Layout );
-					CreateButton( "Snap To Vertex", "gps_fixed", "mesh.snap_to_vertex", SnapToVertex, _vertices.Length > 1, row.Layout );
-					CreateButton( "Weld UVs", "join_inner", "mesh.vertex-weld-uvs", WeldUVs, _vertices.Length > 0, row.Layout );
-					CreateButton( "Edge Cut Tool", "polyline", "mesh.edge-cut-tool", OpenEdgeCutTool, true, row.Layout );
+					_connectButton = CreateButton( "Connect Vertex Path", "meshtools/vertex_tools/connect.png", "mesh.connect", Connect, true, row.Layout );
+					_connectToolTip = _connectButton.ToolTip;
+					RefreshConnectButton();
 
+					CreateButton( "Bevel", "meshtools/vertex_tools/bevel.png", "mesh.bevel", Bevel, _vertices.Length > 0, row.Layout );
+					CreateButton( "Snap To Vertex", "meshtools/vertex_tools/snap_to_vertex.png", "mesh.snap_to_vertex", SnapToVertex, _vertices.Length > 1, row.Layout );
+					CreateButton( "Weld UVs", "meshtools/vertex_tools/weld_uvs.png", "mesh.vertex-weld-uvs", WeldUVs, _vertices.Length > 0, row.Layout );
+					CreateButton( "Edge Cut Tool", "meshtools/vertex_tools/edge_cut_tool.png", "mesh.edge-cut-tool", OpenEdgeCutTool, true, row.Layout );
 					row.Layout.AddStretchCell();
 
 					group.Add( row );
@@ -116,6 +123,11 @@ partial class VertexTool
 			}
 
 			Layout.AddStretchCell();
+
+			{
+				var group = AddGroup( "Visualization" );
+				group.Add( ControlSheetRow.Create( tool.GetSerialized().GetProperty( nameof( ShowSelectionBounds ) ) ) );
+			}
 
 			AddShortcuts(
 				("Lasso Select", "Alt+Shift+Drag"),
@@ -132,24 +144,15 @@ partial class VertexTool
 			_distanceControl?.Enabled = _tool.MergeRangeMode == MergeRange.Fixed;
 		}
 
-		[Shortcut( "mesh.select-all", "CTRL+A", typeof( SceneViewWidget ) )]
-		private void SelectAll()
+		private void RefreshConnectButton()
 		{
-			using var scope = SceneEditorSession.Scope();
-			using var undoScope = SceneEditorSession.Active.UndoScope( "Select All Vertices" ).Push();
+			if ( !_connectButton.IsValid() )
+				return;
 
-			var selection = SceneEditorSession.Active.Selection;
-			selection.Clear();
+			var error = GetConnectError();
 
-			foreach ( var vertexGroup in _vertexGroups )
-			{
-				var vertices = vertexGroup.Key.Mesh.VertexHandles;
-
-				foreach ( var vertex in vertices )
-				{
-					selection.Add( new MeshVertex( vertexGroup.Key, vertex ) );
-				}
-			}
+			_connectButton.Enabled = error is null;
+			_connectButton.ToolTip = error is null ? _connectToolTip : $"{_connectToolTip}<br/> <br/>{error}";
 		}
 
 		[Shortcut( "mesh.edge-cut-tool", "C", typeof( SceneViewWidget ) )]
@@ -163,65 +166,84 @@ partial class VertexTool
 		[Shortcut( "mesh.connect", "V", typeof( SceneViewWidget ) )]
 		private void Connect()
 		{
-			if ( _vertices.Length < 2 )
-				return;
-
 			using var scope = SceneEditorSession.Scope();
 
-			var pairs = new Dictionary<PolygonMesh, List<(VertexHandle, VertexHandle)>>();
+			var paths = BuildConnectPaths();
+			if ( paths.Count == 0 )
+				return;
 
-			using ( SceneEditorSession.Active.UndoScope( "Connect Vertices" )
+			using ( SceneEditorSession.Active.UndoScope( "Connect Vertex Path" )
 				.WithComponentChanges( _components )
 				.Push() )
 			{
-				foreach ( var group in _vertexGroups )
+				var changed = new HashSet<PolygonMesh>();
+
+				foreach ( var (mesh, vertices) in paths )
 				{
-					var mesh = group.Key.Mesh;
-					pairs[mesh] = [];
-
-					foreach ( var hVertex in group )
-					{
-						mesh.GetFacesConnectedToVertex( hVertex.Handle, out var connectedFaces );
-
-						foreach ( var hFace in connectedFaces )
-						{
-							var hFaceVertex = mesh.FindFaceVertexConnectedToVertex( hVertex.Handle, hFace );
-							var hNextFaceVertex = mesh.GetNextVertexInFace( hFaceVertex );
-
-							while ( hNextFaceVertex != hFaceVertex )
-							{
-								var hNextVertex = mesh.GetVertexConnectedToFaceVertex( hNextFaceVertex );
-
-								if ( _vertices.FirstOrDefault( x => x.Handle == hNextVertex ).IsValid() )
-								{
-									pairs[mesh].Add( (hVertex.Handle, hNextVertex) );
-									break;
-								}
-
-								hNextFaceVertex = mesh.GetNextVertexInFace( hNextFaceVertex );
-							}
-						}
-					}
+					if ( mesh.ConnectVertexPath( vertices ) )
+						changed.Add( mesh );
 				}
 
-				foreach ( var group in _vertexGroups )
-				{
-					var mesh = group.Key.Mesh;
-					var vertexPairs = pairs[mesh];
-					var numPairs = vertexPairs.Count;
-
-					if ( vertexPairs.Count == 0 )
-						continue;
-
-					foreach ( var pair in vertexPairs )
-					{
-						mesh.ConnectVertices( pair.Item1, pair.Item2, out _ );
-					}
-
+				foreach ( var mesh in changed )
 					mesh.ComputeFaceTextureCoordinatesFromParameters();
-				}
 			}
+
+			RefreshConnectButton();
 		}
+
+		private List<(PolygonMesh Mesh, VertexHandle[] Vertices)> BuildConnectPaths()
+		{
+			var paths = new List<(PolygonMesh, VertexHandle[])>();
+
+			foreach ( var group in _vertexGroups )
+			{
+				if ( !group.Key.IsValid() )
+					continue;
+
+				var vertices = group.Select( vertex => vertex.Handle ).ToArray();
+				if ( vertices.Length > 1 )
+					paths.Add( (group.Key.Mesh, vertices) );
+			}
+
+			return paths;
+		}
+
+		/// <summary>
+		/// Null if the current selection can be connected, otherwise why it can't.
+		/// </summary>
+		private string GetConnectError()
+		{
+			if ( _vertices.Length < 2 )
+				return "Select at least two vertices.";
+
+			var paths = BuildConnectPaths();
+			if ( paths.Count == 0 )
+				return "Select at least two vertices on the same mesh.";
+
+			var failure = PolygonMesh.ConnectVerticesResult.Success;
+
+			foreach ( var (mesh, vertices) in paths )
+			{
+				var result = mesh.CanConnectVertexPath( vertices );
+
+				if ( result == PolygonMesh.ConnectVerticesResult.Success )
+					return null;
+
+				if ( failure == PolygonMesh.ConnectVerticesResult.Success )
+					failure = result;
+			}
+
+			return DescribeConnectFailure( failure );
+		}
+
+		private static string DescribeConnectFailure( PolygonMesh.ConnectVerticesResult result ) => result switch
+		{
+			PolygonMesh.ConnectVerticesResult.AlreadyConnected => "The selected vertices are already connected by a path.",
+			PolygonMesh.ConnectVerticesResult.BothVerticesInternal => "Both vertices are inside a face. At least one of them has to be on the edge of a face.",
+			PolygonMesh.ConnectVerticesResult.NoSharedFace => "There isn't a continuous face path between the selected vertices.",
+			PolygonMesh.ConnectVerticesResult.OutsideFace => "The new edge would fall outside the face. This happens when a face is concave.",
+			_ => "The selected vertices can't be connected.",
+		};
 
 		[Shortcut( "mesh.snap_to_vertex", "B", typeof( SceneViewWidget ) )]
 		private void SnapToVertex()
@@ -239,6 +261,8 @@ partial class VertexTool
 				foreach ( var vertex in _vertices )
 					vertex.Component.Mesh.SetVertexPosition( vertex.Handle, vertex.Transform.PointToLocal( position ) );
 			}
+
+			RefreshConnectButton();
 		}
 
 		[Shortcut( "mesh.vertex-weld-uvs", "CTRL+F", typeof( SceneViewWidget ) )]
@@ -522,11 +546,7 @@ partial class VertexTool
 				{
 					var world = vertex.PositionWorld;
 
-					world = new Vector3(
-						MathF.Round( world.x / grid ) * grid,
-						MathF.Round( world.y / grid ) * grid,
-						MathF.Round( world.z / grid ) * grid
-					);
+					world = WorkPlane.Snap( WorkPlane.Current, world, grid );
 
 					var local = vertex.Transform.PointToLocal( world );
 

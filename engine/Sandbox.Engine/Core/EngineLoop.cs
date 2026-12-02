@@ -3,12 +3,12 @@ using Sandbox.Audio;
 using Sandbox.Engine;
 using Sandbox.Engine.Settings;
 using Sandbox.Network;
-using Sandbox.Rendering;
 using Sandbox.TextureLoader;
 using Sandbox.UI;
 using Sandbox.Utility;
 using Sandbox.VR;
 using System.Threading.Channels;
+using Sandbox.Platform;
 
 namespace Sandbox;
 
@@ -16,13 +16,41 @@ namespace Sandbox;
 internal static class EngineLoop
 {
 	static double previousTime;
+	static readonly FramePacer framePacer = new();
 
-	static Superluminal _runFrame = new Superluminal( "RunFrame", "#4d5e73" );
-	static Superluminal _frameStart = new Superluminal( "FrameStart", "#2c3541" );
-	static Superluminal _frameEnd = new Superluminal( "FrameEnd", "#2c3541" );
+	// Loop iterations vs frames that actually rendered. Native skips client output when it can't present.
+	internal static long LoopFrames;
+	internal static long RenderedFrames;
+
+	static readonly ProfileScope CpuFrame = new( Diagnostics.Profiler.FrameScopeName );
+	static readonly ProfileScope CpuFrameStart = new( "Engine.FrameStart" );
+	static readonly ProfileScope CpuFrameEnd = new( "Engine.FrameEnd" );
+	static readonly ProfileScope CpuPerformance = new( "Engine.PerformanceStats" );
+	static readonly ProfileScope CpuOverlay = new( "Engine.DebugOverlay" );
+	static readonly ProfileScope CpuFileWatch = new( "Engine.FileWatch" );
+	static readonly ProfileScope CpuVr = new( "Engine.VR" );
+	static readonly ProfileScope CpuResources = new( "Engine.Resources" );
+	static readonly ProfileScope CpuPreviews = new( "Engine.PreviewRenders" );
+	static readonly ProfileScope CpuMenuTick = new( "Engine.MenuTick" );
+	static readonly ProfileScope CpuGameTick = new( "Engine.GameTick" );
+	static readonly ProfileScope CpuMenuLateTick = new( "Engine.MenuLateTick" );
+	static readonly ProfileScope CpuToolsTick = new( "Engine.ToolsTick" );
+	static readonly ProfileScope CpuVoice = new( "Engine.VoiceChat" );
+	static readonly ProfileScope CpuText = new( "Engine.TextRendering" );
+	static readonly ProfileScope CpuLogging = new( "Engine.Logging" );
+	static readonly ProfileScope CpuServices = new( "Engine.Services" );
+	static readonly ProfileScope CpuUi = new( "Engine.SimulateUI" );
+	static readonly ProfileScope CpuDevTools = new( "Engine.DevTools" );
+	static readonly ProfileScope CpuAudioEngine = new( "Engine.AudioEngine" );
+	static readonly ProfileScope CpuInputRouter = new( "Engine.InputRouter" );
+	static readonly ProfileScope CpuParty = new( "Engine.PartyRoom" );
+	static readonly ProfileScope CpuToolsFrame = new( "Engine.ToolsFrame" );
+	static readonly ProfileScope CpuOutput = new( "Engine.ClientOutput" );
+	static readonly ProfileScope CpuToolsRender = new( "Engine.ToolsRender" );
 
 	internal static void RunFrame( CMaterialSystem2AppSystemDict appDict, out bool wantsQuit )
 	{
+		Diagnostics.Profiler.Update( frameBoundary: true );
 		if ( Application.WantsExit )
 		{
 			SoundHandle.Shutdown();
@@ -30,11 +58,19 @@ internal static class EngineLoop
 			g_pEngineServiceMgr.ExitMainLoop();
 		}
 
+		GameWindow.Current?.CompleteStartup();
+
+		LoopFrames++;
+
+		// Enumerating gamepads is slow, so it waits until the first frames have been shown.
+		if ( LoopFrames == 30 ) SdlGamepads.Initialize();
+
 		double time = RealTime.NowDouble;
 		FastTimer frameTimer = FastTimer.StartNew();
 
-		using ( _runFrame.Start() )
+		using ( CpuFrame.Start() )
 		{
+			Application.FrameCount++;
 			RealTime.Update( time );
 			Time.Update( RealTime.Now, RealTime.Delta );
 
@@ -42,7 +78,7 @@ internal static class EngineLoop
 
 			try
 			{
-				using ( _frameStart.Start() )
+				using ( CpuFrameStart.Start() )
 				{
 					FrameStart();
 				}
@@ -65,11 +101,21 @@ internal static class EngineLoop
 
 			try
 			{
-				using ( _frameEnd.Start() )
+				GameWindow.Current?.ApplyPendingMode();
+			}
+			catch ( System.Exception e )
+			{
+				Log.Error( e );
+			}
+
+			try
+			{
+				using ( CpuFrameEnd.Start() )
 				{
 					FrameEnd();
 				}
-				IToolsDll.Current?.RunFrame();
+				using ( CpuToolsFrame.Start() ) IToolsDll.Current?.RunFrame();
+				Bootstrap.TryFinishStartup();
 			}
 			catch ( System.Exception e )
 			{
@@ -77,64 +123,27 @@ internal static class EngineLoop
 			}
 		}
 
-		SleepForFrameRateClamp( frameTimer );
+		var idleMs = framePacer.Wait( FrameRateLimit.FramesPerSecond );
+		PerformanceStats.Timings.Idle.AddMilliseconds( idleMs );
+		DevTools.SampleFrame( frameTimer.ElapsedMilliSeconds, idleMs );
 
 		previousTime = time;
 	}
 
-	static Superluminal _sleepForFrameCap = new Superluminal( "Sleep For Max FPS", Color.Gray );
-
-	static double GetMaxFrameRate()
+	internal static FrameRateLimit FrameRateLimit
 	{
-		if ( Application.IsBenchmark ) return -1;
-		if ( Application.IsHeadless ) return 60;
-
-		int maxFps = RenderSettings.Instance.MaxFrameRate;
-
-		double effectiveFps = maxFps;
-		if ( Game.IsMainMenuVisible )
+		get
 		{
-			int maxMenu = RenderSettings.Instance.MaxFrameRateMenu;
-			if ( maxMenu > 0 && maxMenu < effectiveFps ) effectiveFps = maxMenu;
+			if ( Application.IsBenchmark ) return new( -1, "benchmark" );
+			if ( Application.IsHeadless ) return new( 60, "headless" );
+
+			if ( GameSurface.Current is { } surface )
+			{
+				var vsync = surface.VSync;
+				return FrameRateLimit.FromSettings( WindowInput.IsAppActive(), vsync, vsync ? surface.RefreshRate : 0 );
+			}
+			return new( -1, "uncapped" );
 		}
-
-		if ( !InputSystem.IsAppActive() )
-		{
-			// Inactive cap is bounded by the effective active cap so the menu cap still applies when tabbed out.
-			int maxInactive = RenderSettings.Instance.MaxFrameRateInactive;
-			if ( maxInactive <= 0 ) return effectiveFps;
-			if ( maxInactive > effectiveFps ) return effectiveFps;
-			return maxInactive;
-		}
-
-		return effectiveFps;
-	}
-
-	static void SleepForFrameRateClamp( FastTimer frameTime )
-	{
-		double maxFps = GetMaxFrameRate();
-		if ( maxFps <= 0 ) return;
-
-		using var inst = _sleepForFrameCap.Start();
-
-		double targetMilliseconds = 1000.0 / maxFps;
-		if ( targetMilliseconds > 100 ) targetMilliseconds = 100; // min is 10fps
-		if ( frameTime.ElapsedMilliSeconds >= targetMilliseconds ) return; // no sleep needed
-
-		var sleepMs = targetMilliseconds - frameTime.ElapsedMilliSeconds;
-
-		if ( sleepMs > 1.0 )
-		{
-			System.Threading.Thread.Sleep( (int)sleepMs );
-		}
-
-		// sleep is inaccurate (to nearest 1ms, we call timeBeginPeriod in engine)
-		// so bleed off any residual fractions of a millisecond
-		while ( frameTime.ElapsedMilliSeconds < targetMilliseconds )
-		{
-			// wait
-		}
-
 	}
 
 	/// <summary>
@@ -144,30 +153,26 @@ internal static class EngineLoop
 	{
 		using var __ = PerformanceStats.Timings.Input.Scope();
 
-		g_pInputService.Pump();
+		SdlEvents.Poll();
 	}
 
 	internal static void FrameStart()
 	{
 		ThreadSafe.AssertIsMainThread();
 
-		//
-		// Let the Steam API and Steam Game Server API think
-		//
-		NativeEngine.Steam.SteamGameServer_RunCallbacks();
-		NativeEngine.Steam.SteamAPI_RunCallbacks();
+		SteamNative.Runtime.RunCallbacks();
 
 		//
 		// Update performance stats (should be called every frame)
 		//
-		UpdatePerformance();
-		DebugOverlay.Draw();
+		using ( CpuPerformance.Start() ) UpdatePerformance();
+		using ( CpuOverlay.Start() ) DebugOverlay.Draw();
 		UpdateInput();
 
 		//
 		// Dispatch callbacks for any changed files
 		//
-		FileWatch.Tick();
+		using ( CpuFileWatch.Start() ) FileWatch.Tick();
 
 		//
 		// Update any animated textures
@@ -180,14 +185,17 @@ internal static class EngineLoop
 		//
 		// Update VR
 		//
-		VRSystem.FrameStart();
+		using ( CpuVr.Start() ) VRSystem.FrameStart();
 
 		//
 		// Expire any unused resources
 		//
-		NativeResourceCache.Tick();
-		Game.Resources.PruneWeakIndex();
-		Mounting.MountUtility.TickPreviewRenders();
+		using ( CpuResources.Start() )
+		{
+			NativeResourceCache.Tick();
+			Game.Resources.PruneWeakIndex();
+		}
+		using ( CpuPreviews.Start() ) Mounting.MountUtility.TickPreviewRenders();
 
 		//
 		// Run Tasks
@@ -198,10 +206,10 @@ internal static class EngineLoop
 		// Let the context's tick
 		//
 
-		IMenuDll.Current?.Tick();
-		IGameInstanceDll.Current?.Tick();
-		IMenuDll.Current?.LateTick();
-		IToolsDll.Current?.Tick();
+		using ( CpuMenuTick.Start() ) IMenuDll.Current?.Tick();
+		using ( CpuGameTick.Start() ) IGameInstanceDll.Current?.Tick();
+		using ( CpuMenuLateTick.Start() ) IMenuDll.Current?.LateTick();
+		using ( CpuToolsTick.Start() ) IToolsDll.Current?.Tick();
 
 
 		//
@@ -214,24 +222,27 @@ internal static class EngineLoop
 		//
 		if ( !Application.IsHeadless )
 		{
-			using ( IGameInstanceDll.Current?.PushScope() )
+			using ( IGameInstanceDll.Current?.PushScope() ?? default )
 			{
-				VoiceManager.Tick();
-				Sandbox.TextRendering.Tick();
+				using ( CpuVoice.Start() ) VoiceChat.Tick();
+				using ( CpuText.Start() ) Sandbox.TextRendering.Tick();
 			}
 		}
 
 		//
 		// If we have any queued console messages, we can print them now
 		//
-		Logging.PushQueuedMessages();
+		using ( CpuLogging.Start() ) Logging.PushQueuedMessages();
 
 		//
 		// Allow the events to push if they want
 		//
-		Api.Events.TickEvents();
-		Api.Stats.TickStats();
-		Sandbox.Services.Messaging.ProcessMessages();
+		using ( CpuServices.Start() )
+		{
+			Api.Events.TickEvents();
+			Api.Stats.TickStats();
+			Sandbox.Services.Messaging.ProcessMessages();
+		}
 
 		// Simulate UI last. This works out all the styles and shit, so we want
 		// that to be reflected right BEFORE the frame is rendered.
@@ -239,6 +250,9 @@ internal static class EngineLoop
 		{
 			SimulateUI();
 		}
+
+		// After the game and menu UI so it draws over them. Outside the UI scope so it doesn't count as the game's UI.
+		using ( CpuDevTools.Start() ) DevTools.Simulate();
 
 		// Give each sound handle an opportunity to for a frame think
 		using ( PerformanceStats.Timings.Audio.Scope() )
@@ -251,20 +265,20 @@ internal static class EngineLoop
 		//
 		if ( !Application.IsHeadless )
 		{
-			Engine.InputRouter.Frame();
+			using ( CpuInputRouter.Start() ) Engine.InputRouter.Frame();
 		}
 
 		// Keep room up to date
-		PartyRoom.Current?.Tick();
+		using ( CpuParty.Start() ) PartyRoom.Current?.Tick();
 
-		Audio.AudioEngine.Tick();
+		using ( CpuAudioEngine.Start() ) Audio.AudioEngine.Tick();
 	}
 
 	public static void RunAsyncTasks()
 	{
 		using ( PerformanceStats.Timings.Async.Scope() )
 		{
-			using var sceneScope = IGameInstanceDll.Current?.PushScope();
+			using var sceneScope = IGameInstanceDll.Current?.PushScope() ?? default;
 
 			ThreadSafe.AssertIsMainThread();
 			MainThread.RunQueues();
@@ -288,15 +302,6 @@ internal static class EngineLoop
 		VRSystem.FrameEnd();
 
 		//
-		// Free strings allocated by Interop shit, and let us know how many
-		//
-		int count = Interop.Free();
-		if ( count > 10 )
-		{
-			//log.Trace( $"Interop Free: {count}" );
-		}
-
-		//
 		// Run threaded stuff that needed to
 		// happen on the main thread
 		//
@@ -317,134 +322,68 @@ internal static class EngineLoop
 	}
 
 
-	static unsafe void UpdatePerformance()
+	static void UpdatePerformance()
 	{
 		PerformanceStats.Frame();
 		Api.Performance.Frame();
 	}
 
 
-	static Superluminal _simulateUiGame = new Superluminal( "Simulate GameUI", "#2c3541" );
-	static Superluminal _simulateUiMenu = new Superluminal( "Simulate GameUI", "#2c3541" );
+	static readonly ProfileScope CpuGameUi = new( "Engine.SimulateGameUI" );
+	static readonly ProfileScope CpuMenuUi = new( "Engine.SimulateMenuUI" );
 
 	private static void SimulateUI()
 	{
+		using var cpu = CpuUi.Start();
 		ThreadSafe.AssertIsMainThread();
 		VideoTextureLoader.TickVideoPlayers();
-		TooltipSystem.Frame();
 		PanelRealTime.Update();
 
-		using ( _simulateUiGame.Start() )
+		using ( CpuGameUi.Start() )
 		{
 			IGameInstanceDll.Current?.SimulateUI();
 		}
 
-		using ( _simulateUiMenu.Start() )
+		using ( CpuMenuUi.Start() )
 		{
 			IMenuDll.Current?.SimulateUI();
 		}
+
+		StandaloneLoadingScreen.Tick();
 	}
-
-	private static Logger nativeLogger = Logging.GetLogger( "Native" );
-
-	static string partial = "";
-
-	internal static void Print( int severity, string logger, string message )
-	{
-		partial += message;
-
-		if ( !partial.Contains( "\n" ) )
-			return;
-
-		if ( partial.EndsWith( '\n' ) )
-		{
-			message = partial;
-			partial = "";
-		}
-		else
-		{
-			var i = partial.LastIndexOf( '\n' );
-			message = partial.Substring( 0, i );
-			partial = partial.Substring( i );
-		}
-
-		message = message.TrimEnd( new[] { '\n', '\r' } );
-		NLog.LogLevel level = severity switch
-		{
-			0 => NLog.LogLevel.Info,
-			1 => NLog.LogLevel.Info,
-			2 => NLog.LogLevel.Warn,
-			3 => NLog.LogLevel.Warn,
-			4 => NLog.LogLevel.Error,
-			5 => NLog.LogLevel.Fatal,
-			_ => NLog.LogLevel.Info,
-		};
-
-		var logName = $"engine/{logger}";
-		nativeLogger.WriteToTargets( level, null, $"{message}", logName );
-	}
-
-	internal static void Print( bool debug, string message )
-	{
-		message = message.TrimEnd( new[] { '\n', '\r' } );
-
-		if ( debug )
-		{
-			nativeLogger.Trace( message );
-		}
-		else
-		{
-			nativeLogger.Info( message );
-		}
-	}
-
-	/// <summary>
-	/// A console command has arrived, or a convar has changed
-	/// </summary>
-	internal static void DispatchConsoleCommand( string name, string args, long flaglong )
-	{
-		var convar = ConVarSystem.Find( name );
-		if ( convar is null )
-		{
-			Log.Warning( $"Unknown Command: {name}" );
-			return;
-		}
-
-		convar.Run( args );
-	}
-
-	static Superluminal _clientOutput = new Superluminal( "OnClientOutput", "#3a6ea5" );
-	static Superluminal _toolsRender = new Superluminal( "Tools Render", "#6e6e3a" );
-	static Superluminal _gameRender = new Superluminal( "Game Render", "#3a6e4d" );
-	static Superluminal _menuRender = new Superluminal( "Menu Render", "#6e3a6e" );
 
 	internal static void OnClientOutput()
 	{
-		using var _outputScope = _clientOutput.Start();
+		using var cpu = CpuOutput.Start();
+		RenderedFrames++;
+
+		// Choose g_flTime before rendering, independently of temporary menu and preview scene scopes.
+		var renderTime = Game.IsPlaying && GlobalContext.Game.ActiveScene is { IsValid: true } gameScene
+			? (float)gameScene.TimeNow
+			: RealTime.Now;
+
+		CSceneSystem.SetNextRenderTime( renderTime );
+
+		// Flush envmaps in their own view scope before we do any view rendering
+		Scene.RenderAllEnvmaps();
+
+		// r_managed_scene_compare renders to a bitmap, which has to happen before any views are rendering
+		Rendering.ManagedSceneRendering.BeforeRenderingViews();
+
+		// UI windows own their own swap chains, they're not part of anyone's view
+		Sandbox.UI.PanelWindows.FrameAll();
 
 		// The editor renders it's own game scene
 		if ( Application.IsEditor )
 		{
-			using ( _toolsRender.Start() )
+			Sandbox.UI.ScenePanel.RenderPending();
+
+			using ( CpuToolsRender.Start() )
 				IToolsDll.Current?.OnRender();
 			return;
 		}
 
-		var engineChain = g_pEngineServiceMgr.GetEngineSwapChain();
-
-		using ( _gameRender.Start() )
-			IGameInstanceDll.Current?.OnRender( engineChain );
-		using ( _menuRender.Start() )
-			IMenuDll.Current?.OnRender( engineChain );
-	}
-
-	/// <summary>
-	/// Called right at the end of a view being submitted, so everything CPU is done and it's handed off to the GPU.
-	/// This is also called for any dependent views.
-	/// </summary>
-	internal static void OnSceneViewSubmitted( ISceneView view )
-	{
-		RenderPipeline.OnSceneViewSubmitted( view );
+		GameWindow.Current?.Render();
 	}
 
 	static Channel<IDisposable> FrameEndDisposables = Channel.CreateUnbounded<IDisposable>();

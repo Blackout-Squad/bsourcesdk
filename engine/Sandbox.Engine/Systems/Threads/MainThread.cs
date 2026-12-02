@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Channels;
+using Sandbox.Engine;
 
 namespace Sandbox;
 
@@ -10,8 +11,11 @@ namespace Sandbox;
 /// </summary>
 public static class MainThread
 {
+	static readonly ProfileScope CpuDisposals = new( "Tasks.DisposeQueuedObjects" );
+	static readonly ProfileScope CpuActions = new( "Tasks.RunQueuedActions" );
+
 	static Channel<IDisposable> Disposables = Channel.CreateUnbounded<IDisposable>();
-	static Channel<Action> Actions = Channel.CreateUnbounded<Action>();
+	static Channel<(Action Method, GlobalContext Context)> Actions = Channel.CreateUnbounded<(Action, GlobalContext)>();
 
 	static TaskFactory s_Factory;
 
@@ -74,9 +78,12 @@ public static class MainThread
 	{
 		ThreadSafe.AssertIsMainThread();
 
-		while ( Disposables.Reader.TryRead( out var disposable ) )
+		using ( CpuDisposals.Start() )
 		{
-			disposable.Dispose();
+			while ( Disposables.Reader.TryRead( out var disposable ) )
+			{
+				disposable.Dispose();
+			}
 		}
 
 		RunMainThreadQueues();
@@ -84,6 +91,7 @@ public static class MainThread
 
 	/// <summary>
 	/// When running in another thread you can queue a method to run in the main thread.
+	/// Queued methods retain the originating game or menu context.
 	/// If you are on the main thread we will execute the method immediately and return.
 	/// </summary>
 	public static void Queue( Action method )
@@ -94,7 +102,7 @@ public static class MainThread
 			return;
 		}
 
-		Actions.Writer.TryWrite( method );
+		Actions.Writer.TryWrite( (method, GlobalContext.Current) );
 	}
 
 	public static void Queue( Func<CancellationToken, ValueTask> methodAsync )
@@ -115,13 +123,17 @@ public static class MainThread
 	/// </summary>
 	internal static void RunMainThreadQueues()
 	{
+		using var cpu = CpuActions.Start();
 		ThreadSafe.AssertIsMainThread();
 
+		var profiling = Profiler.ScopesActive;
 		while ( Actions.Reader.TryRead( out var action ) )
 		{
 			try
 			{
-				action();
+				using var scope = new GlobalContext.GlobalContextScope( action.Context );
+				using var callback = profiling ? ProfileCallbackScopes.ForMethod( action.Method.Method ).Start() : default;
+				action.Method();
 			}
 			catch ( System.Exception e )
 			{

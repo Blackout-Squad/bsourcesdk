@@ -82,12 +82,12 @@ namespace Topten.RichTextKit
 		/// <summary>
 		/// The text color for text in this run.
 		/// </summary>
-		SKColor TextColor { get; }
+		SKColorF TextColor { get; }
 
 		/// <summary>
 		/// The text underline color in this run.
 		/// </summary>
-		SKColor? UnderlineColor { get; }
+		SKColorF? UnderlineColor { get; }
 
 		/// <summary>
 		/// The text underline or strike through thickness in this run.
@@ -102,7 +102,7 @@ namespace Topten.RichTextKit
 		/// <summary>
 		/// The background color of this run.
 		/// </summary>
-		SKColor BackgroundColor { get; }
+		SKColorF BackgroundColor { get; }
 
 		/// <summary>
 		/// Extra spacing between each character
@@ -123,6 +123,16 @@ namespace Topten.RichTextKit
 		/// Numeric variant selection (eg: tabular-width numerals).
 		/// </summary>
 		FontVariantNumeric FontVariantNumeric { get; }
+
+		/// <summary>
+		/// Explicit OpenType axis values for this run.
+		/// </summary>
+		FontVariationSettings FontVariationSettings => default;
+
+		/// <summary>
+		/// Controls automatic optical sizing for this run.
+		/// </summary>
+		FontOpticalSizing FontOpticalSizing => FontOpticalSizing.Auto;
 
 		/// <summary>
 		/// Text direction override for this span

@@ -68,9 +68,9 @@ public struct FindPackageQuery
 	public List<string> WithoutTag;
 
 	/// <summary>
-	/// In contest
+	/// In jam
 	/// </summary>
-	public string InContest;
+	public string InJam;
 
 	/// <summary>
 	/// Content created for this game, specifically
@@ -88,13 +88,18 @@ public struct FindPackageQuery
 	public string TargetPackage;
 
 	/// <summary>
+	/// Only games that can be played with this many players. Set by the "players:N" query token.
+	/// </summary>
+	public int? Players;
+
+	/// <summary>
 	/// Only show packages that we haven't played
 	/// </summary>
 	public bool Unplayed;
 
 	/// <summary>
 	/// Hide games/maps tagged "incomplete" in the index (low-effort, near-empty storefront).
-	/// Set by the "is:complete" query token — used by curated shelves like Up and Coming.
+	/// Set by the "is:complete" query token.
 	/// </summary>
 	public bool RequireComplete;
 
@@ -136,6 +141,9 @@ public struct FindPackageQuery
 		SpawnsWeek,
 		SpawnsMonth,
 
+		/// <summary>
+		/// Order by live player count, highest first.
+		/// </summary>
 		PlayersNow,
 
 		/// <summary>
@@ -143,32 +151,32 @@ public struct FindPackageQuery
 		/// </summary>
 		None,
 
-		/// <summary>Sort by Wilson lower bound on review proportion — "best rated".</summary>
+		/// <summary>
+		/// Sort by the Wilson lower bound on positive thumb votes.
+		/// </summary>
 		BestRated,
 
-		/// <summary>Sort by total review count — "most reviewed".</summary>
-		MostReviewed,
+		/// <summary>
+		/// Sort by the composite quality score.
+		/// </summary>
+		Quality = 22,
 
-		/// <summary>Composite quality score — popularity, reviews, engagement, freshness.</summary>
-		Quality,
-
-		/// <summary>Well-reviewed but low-traffic packages.</summary>
+		/// <summary>
+		/// Highly rated packages with low traffic.
+		/// </summary>
 		HiddenGem,
-
-		/// <summary>"Because you played X" — packages co-played by users with similar history.</summary>
-		Recommended,
 
 		/// <summary>
 		/// Games/maps the user has played that have been published since they last played,
 		/// ranked by likely interest (playtime × recency). Needs SteamId.
 		/// </summary>
-		UpdatedSincePlayed,
+		UpdatedSincePlayed = 25,
 	}
 
 	public static FindPackageQuery Parse( string query, long steamid )
 	{
 		if ( string.IsNullOrWhiteSpace( query ) )
-			return default;
+			return new FindPackageQuery { SteamId = steamid };
 
 		var find = new FindPackageQuery
 		{
@@ -252,8 +260,11 @@ public struct FindPackageQuery
 				find.PrimaryAsset = value.ToLower();
 				return true;
 
+			// "contest:" is the old name for this filter. It is in the docs, in saved
+			// searches and in shipped game clients, so it keeps working.
+			case "jam":
 			case "contest":
-				find.InContest = value;
+				find.InJam = value;
 				return true;
 
 			case "in":
@@ -266,6 +277,11 @@ public struct FindPackageQuery
 
 			case "org":
 				find.Org = value;
+				return true;
+
+			case "players":
+				if ( int.TryParse( value, out var players ) && players > 0 )
+					find.Players = players;
 				return true;
 
 			case "is":
@@ -335,7 +351,6 @@ public struct FindPackageQuery
 			"spawnsmonth" => SortMode.SpawnsMonth,
 			"playersnow" => SortMode.PlayersNow,
 			"bestrated" or "rated" => SortMode.BestRated,
-			"mostreviewed" or "reviewed" => SortMode.MostReviewed,
 			"quality" => SortMode.Quality,
 			"hiddengem" or "underrated" => SortMode.HiddenGem,
 			// "spawns*" enum values exist for binary compat but have no Kusto-side

@@ -9,15 +9,10 @@ internal static partial class PackageManager
 	static Logger log = new Logger( "PackageManager" );
 
 	/// <summary>
-	/// The library used to load assemblies
+	/// Resolves Cecil assembly definitions for hotload. Package assemblies are supplied on demand.
 	/// </summary>
-	internal static AccessControl AccessControl { get; } = new AccessControl { PackageAssemblyResolver = GetPackageAssemblyBytes };
+	internal static PackageAssemblyResolver AssemblyResolver { get; } = new PackageAssemblyResolver { PackageBytes = GetPackageAssemblyBytes };
 
-	/// <summary>
-	/// Provides the raw DLL bytes for a <c>package.*</c> assembly by searching the active packages'
-	/// assembly filesystems. Used by <see cref="AccessControl"/> to build Cecil definitions on demand
-	/// during verification. Context-free and static - it reads only global package state.
-	/// </summary>
 	private static byte[] GetPackageAssemblyBytes( string assemblyName )
 	{
 		var filename = $"{assemblyName}.dll";
@@ -30,6 +25,11 @@ internal static partial class PackageManager
 	}
 
 	public static BaseFileSystem MountedFileSystem { get; private set; } = new AggregateFileSystem();
+
+	/// <summary>
+	/// Goes up whenever a package's files are mounted or unmounted, so a reset can tell nothing's changed since the last.
+	/// </summary>
+	internal static int MountGeneration;
 	public static HashSet<ActivePackage> ActivePackages { get; private set; } = new HashSet<ActivePackage>();
 
 	/// <summary>
@@ -37,66 +37,94 @@ internal static partial class PackageManager
 	/// </summary>
 	public static event Action<ActivePackage, string> OnPackageInstalledToContext;
 
-	static async Task<Package> FetchPackageAsync( string ident, bool localPriority )
-	{
-		if ( localPriority && Package.TryParseIdent( ident, out var parts ) && !parts.local )
-		{
-			if ( await Package.Fetch( $"{parts.org}.{parts.package}#local", false ) is Package package )
-			{
-				return package;
-			}
-		}
-
-		return await Package.Fetch( ident, false );
-	}
-
-
 	/// <summary>
 	/// Install a package
 	/// </summary>
 	internal static async Task<ActivePackage> InstallAsync( PackageLoadOptions options )
 	{
-		if ( options.PackageIdent == "local.base" )
-			options.PackageIdent = "local.base#local";
-
-		//
-		// If this package exists then mark it with our tag and move on
-		//
-		var existingPackage = Find( options.PackageIdent, options.AllowLocalPackages );
-		if ( existingPackage != null )
-		{
-			existingPackage.AddContextTag( options.ContextTag );
-			log.Info( $"Install Package (Already Mounted) {options.PackageIdent} [{options.ContextTag}]" );
-			options.Loading?.LoadingProgress( LoadingProgress.Create( $"Loading {existingPackage.Package.Title}" ) );
-			return existingPackage;
-		}
-
-		log.Trace( $"Install Package {options.PackageIdent} [{options.ContextTag}]" );
-		options.Loading?.LoadingProgress( LoadingProgress.Create( $"Fetching {options.PackageIdent}" ) );
-		var package = await FetchPackageAsync( options.PackageIdent, options.AllowLocalPackages );
-
 		options.CancellationToken.ThrowIfCancellationRequested();
 
-		if ( package == null )
-		{
+		var existing = Find( options.PackageIdent );
+		var package = Project.FindByIdent( options.PackageIdent )?.Package ?? existing?.Package;
+		if ( package is null && options.Package is not LocalPackage )
+			package = options.Package;
+
+		package ??= await Package.FetchAsync( options.PackageIdent, false );
+		if ( package is null )
 			throw new FileNotFoundException( $"Unable to find package '{options.PackageIdent}'" );
-		}
 
-		//
-		// If this package has dependencies then download them first
-		//
-		await InstallDependencies( package, options );
+		if ( package.IsRemoteMap )
+			throw new InvalidOperationException( $"Load map '{package.FullIdent}' by Workshop item ID or asset path." );
 
-		var ap = await ActivePackage.Create( package, options.CancellationToken, options );
-		options.CancellationToken.ThrowIfCancellationRequested();
-
-		if ( package.IsRemote && package.TypeName == "game" && !ap.HasPrecompiledDlls() )
+		if ( package is LocalPackage local )
 		{
-			throw new System.Exception( "This game has no precompiled assemblies!" );
+			if ( local.Project.Broken )
+				throw new InvalidOperationException( $"Couldn't load local project '{local.FullIdent}'" );
+
+			if ( options.ContextTag != "game" && local.Project.NeedsInstallCompilation )
+			{
+				options.Loading?.LoadingProgress( LoadingProgress.Create( $"Compiling {local.Title}" ) );
+				if ( await Project.AddGameFromFile( local.Project.ConfigFilePath ) is null )
+					throw new InvalidOperationException( $"Couldn't load local project '{local.FullIdent}'" );
+			}
 		}
 
-		ap.AddContextTag( options.ContextTag );
-		return ap;
+		options.CancellationToken.ThrowIfCancellationRequested();
+		if ( existing?.Package == package && existing.FileSystem is not null )
+		{
+			existing.AddContextTag( options.ContextTag );
+			options.Loading?.LoadingProgress( LoadingProgress.Create( $"Loading {package.Title}" ) );
+			return existing;
+		}
+
+		options.Loading?.LoadingProgress( LoadingProgress.Create( $"Loading {package.Title}" ) );
+
+		//
+		// Dependencies install one at a time and before this package, so they mount in a fixed order.
+		// Their files and ours all download at once in the background, and each install finds them cached.
+		//
+		using var prefetchCancel = CancellationTokenSource.CreateLinkedTokenSource( options.CancellationToken );
+		var prefetch = options.IsDependency || !package.EnumerateInstallDependencies().Any()
+			? Task.CompletedTask
+			: PrefetchAsync( package, true, prefetchCancel.Token );
+
+		try
+		{
+			await InstallDependencies( package, options with { IsDependency = true } );
+			options.CancellationToken.ThrowIfCancellationRequested();
+
+			// Another request can finish mounting this project while its dependencies install.
+			if ( Find( options.PackageIdent ) is { } mounted )
+			{
+				mounted.AddContextTag( options.ContextTag );
+				return mounted;
+			}
+
+			var prepared = await ActivePackage.Create( package, options.CancellationToken, options );
+			var registered = Project.FindByIdent( options.PackageIdent )?.Package;
+
+			// Project registration can change while published files download or compile.
+			if ( registered != (package as LocalPackage) )
+			{
+				prepared.DisposeFileSystems();
+				return await InstallAsync( options with { Package = null } );
+			}
+
+			if ( Find( options.PackageIdent ) is { } installed )
+			{
+				prepared.DisposeFileSystems();
+				installed.AddContextTag( options.ContextTag );
+				return installed;
+			}
+
+			prepared.Activate( options );
+			return prepared;
+		}
+		finally
+		{
+			prefetchCancel.Cancel();
+			await prefetch;
+		}
 	}
 
 	public static void UnmountTagged( string tag )
@@ -113,7 +141,9 @@ internal static partial class PackageManager
 
 	private static void UnmountUntagged()
 	{
-		foreach ( var item in ActivePackages.Where( x => x.Tags.Count() == 0 ).ToArray() )
+		var unmounted = ActivePackages.Where( x => x.Tags.Count() == 0 ).ToArray();
+
+		foreach ( var item in unmounted )
 		{
 			log.Trace( $"Unmounting '{item.Package.FullIdent}' - no tags remaining" );
 
@@ -135,32 +165,13 @@ internal static partial class PackageManager
 	{
 		HashSet<string> dependancies = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 
-		bool hasLocalBase = false;
-
 		//
 		// This is the right way to reference packages. We should move everything else
 		// to use this.
 		//
-		foreach ( var i in package.EnumeratePackageReferences() )
+		foreach ( var i in package.EnumerateInstallDependencies() )
 		{
 			dependancies.Add( i );
-
-			// if we have a gamemode reference - then that contains the base library!
-			if ( package.TypeName == "game" )
-			{
-				hasLocalBase = true;
-			}
-		}
-
-		if ( package is LocalPackage packageLocal )
-		{
-			//
-			// Hack Sadface: If this is a local game then include the base as a dependency
-			//
-			if ( !hasLocalBase && packageLocal.NeedsLocalBasePackage() )
-			{
-				dependancies.Add( "local.base#local" );
-			}
 		}
 
 		//
@@ -168,11 +179,49 @@ internal static partial class PackageManager
 		//
 		foreach ( var packageName in dependancies )
 		{
-			await InstallAsync( options with { PackageIdent = packageName } );
+			await InstallAsync( options with { PackageIdent = packageName, Package = null } );
 			options.CancellationToken.ThrowIfCancellationRequested();
 		}
 
 		options.CancellationToken.ThrowIfCancellationRequested();
+	}
+
+	/// <summary>
+	/// Download the files of everything a package depends on into the asset cache, all at once, and the
+	/// package's own files with <paramref name="includeRoot"/>. Nothing is mounted. Never throws, the
+	/// installs report any failure.
+	/// </summary>
+	internal static async Task PrefetchAsync( Package root, bool includeRoot, CancellationToken token )
+	{
+		// Keep upgrades paused across the entire dependency tree, including manifest fetches.
+		using var textureDownload = TextureWebStreaming.BeginDownload();
+		var seen = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		bool Unseen( string ident ) { lock ( seen ) return seen.Add( ident ); }
+
+		async Task Prefetch( Package package, bool own )
+		{
+			var dependencies = package.EnumerateInstallDependencies().Where( Unseen ).ToArray();
+
+			var fetches = dependencies.Select( async ident =>
+			{
+				if ( Find( ident ) is not null ) return;
+				if ( await Package.FetchAsync( ident, false ) is Package dependency )
+					await Prefetch( dependency, true );
+			} );
+
+			var files = own && package.IsRemote ? package.Prefetch( token ) : Task.CompletedTask;
+			await Task.WhenAll( fetches.Append( files ) );
+		}
+
+		try
+		{
+			await Prefetch( root, includeRoot );
+		}
+		catch ( OperationCanceledException ) { }
+		catch ( Exception e )
+		{
+			log.Trace( $"Prefetching {root.FullIdent} failed: {e.Message}" );
+		}
 	}
 
 	/// <summary>
@@ -185,7 +234,7 @@ internal static partial class PackageManager
 			try
 			{
 				// install this package
-				await InstallAsync( new PackageLoadOptions() { PackageIdent = project.Package.FullIdent, ContextTag = "local", CancellationToken = token, AllowLocalPackages = true } );
+				await InstallAsync( new PackageLoadOptions() { PackageIdent = project.Package.FullIdent, ContextTag = "local", CancellationToken = token } );
 			}
 			catch ( Exception ex )
 			{
@@ -214,26 +263,18 @@ internal static partial class PackageManager
 	}
 
 	/// <summary>
-	/// Retrieve a package by ident.
+	/// Find a mounted package by its identifier.
 	/// </summary>
-	internal static ActivePackage Find( string packageIdent )
+	internal static ActivePackage Find( string packageIdent, bool exactName = false )
 	{
-		return ActivePackages.Where( x => x.Package.IsNamed( packageIdent ) ).First();
-	}
+		if ( Project.FindByIdent( packageIdent ) is { } project )
+		{
+			var local = project.Package;
+			return ActivePackages.FirstOrDefault( x => x.Package == local );
+		}
 
-	/// <summary>
-	/// Retrieve a package by ident and minimum download mode.
-	/// </summary>
-	internal static ActivePackage Find( string packageIdent, bool allowLocalPackages, bool exactName = false )
-	{
-		// don't search for exact name if it starts with local
-		// because it might be #local, or not
-		if ( packageIdent.StartsWith( "local." ) )
-			exactName = false;
-
-		return ActivePackages.FirstOrDefault( x =>
-			(exactName ? string.Equals( x.Package.FullIdent, packageIdent, StringComparison.OrdinalIgnoreCase ) : x.Package.IsNamed( packageIdent ))
-			&& (allowLocalPackages || x.Package is not LocalPackage) );
+		return ActivePackages.FirstOrDefault( x => x.Package is not LocalPackage && (exactName
+			? string.Equals( x.Package.FullIdent, packageIdent, StringComparison.OrdinalIgnoreCase )
+			: x.Package.IsNamed( packageIdent )) );
 	}
 }
-

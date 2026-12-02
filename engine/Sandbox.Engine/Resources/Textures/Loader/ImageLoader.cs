@@ -9,11 +9,12 @@ internal static class Image
 	{
 		".png",
 		".jpg",
+		".jpeg",
 		".gif",
 		".webp",
 		".tga",
-		".psd",
-		".tif",
+		".exr",
+		".pfm",
 		".ies",
 	};
 
@@ -47,7 +48,8 @@ internal static class Image
 				var animation = new Texture.Animation( codec );
 				codec = null; // ownership transferred to Animation
 
-				var texture = CreateTexture( animation.Bitmap, debugName );
+				var texture = CreateTexture( animation.Bitmap );
+				texture.IsAnimated = true;
 				animation.Texture = new System.WeakReference<Texture>( texture );
 				Texture.Animations.Add( animation );
 
@@ -55,10 +57,19 @@ internal static class Image
 			}
 			else
 			{
-				using var image = SKImage.FromEncodedData( data );
-				using var bitmap = SKBitmap.FromImage( image );
+				// Decode straight from the codec asking for straight (unpremultiplied) alpha, the same as
+				// Bitmap.Loading does. Going via SKImage.FromEncodedData / SKBitmap.FromImage silently
+				// gives premultiplied pixels, which nothing downstream expects.
+				var info = new SKImageInfo( codec.Info.Width, codec.Info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul );
+				using var bitmap = SKBitmap.Decode( codec, info );
 
-				var texture = CreateTexture( bitmap, debugName );
+				if ( bitmap is null )
+				{
+					Log.Warning( $"Error decoding image: {debugName}" );
+					return default;
+				}
+
+				var texture = CreateTexture( bitmap );
 				return texture;
 			}
 		}
@@ -68,7 +79,7 @@ internal static class Image
 		}
 	}
 
-	internal static unsafe Texture Load( BaseFileSystem filesystem, string filename )
+	private static unsafe Texture LoadNativeFile( BaseFileSystem filesystem, string filename )
 	{
 		if ( !filesystem.FileExists( filename ) )
 			return null;
@@ -100,7 +111,6 @@ internal static class Image
 			}
 
 			var texture = Texture.Create( width, height, format )
-				.WithName( filename )
 				.WithData( data, dataSize )
 				.WithMips( numMips )
 				.Finish();
@@ -113,7 +123,7 @@ internal static class Image
 		}
 	}
 
-	private static Texture CreateTexture( SKBitmap bitmap, string name )
+	private static Texture CreateTexture( SKBitmap bitmap )
 	{
 		var format = bitmap.ColorType switch
 		{
@@ -126,7 +136,6 @@ internal static class Image
 		int numMips = (int)Math.Log2( Math.Min( bitmap.Width, bitmap.Height ) ) + 1;
 
 		var texture = Texture.Create( bitmap.Width, bitmap.Height, format )
-			.WithName( name )
 			.WithData( bitmap.GetPixels(), bitmap.ByteCount )
 			.WithMips( numMips )
 			.Finish();
@@ -138,17 +147,20 @@ internal static class Image
 	{
 		filename = filename.Normalize();
 
-		if ( Game.Resources.Get<Texture>( filename ) is { } cached )
-			return cached;
-
 		try
 		{
 			Texture tex = default;
 
 			var extension = System.IO.Path.GetExtension( filename );
-			if ( extension == ".tga" || extension == ".psd" || extension == ".tif" )
+			if ( extension is ".exr" or ".pfm" )
 			{
-				tex = Load( filesystem, filename );
+				using var bitmap = Bitmap.CreateFromHdrBytes( filesystem.ReadAllBytes( filename ), extension );
+				return bitmap?.ToTexture();
+			}
+
+			if ( extension == ".tga" )
+			{
+				tex = LoadNativeFile( filesystem, filename );
 			}
 			else if ( extension == ".ies" )
 			{
@@ -164,7 +176,6 @@ internal static class Image
 				tex = Load( stream, filename );
 			}
 
-			tex?.RegisterWeakResourceId( filename );
 			return tex;
 		}
 		catch ( System.IO.FileNotFoundException e )

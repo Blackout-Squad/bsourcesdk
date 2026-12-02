@@ -36,6 +36,7 @@
     <ProjectReference Include="..\BlowoutTeamSoft\Source2\Source2.Core\BlowoutTeamSoft.Source2.Core.csproj" />
     <ProjectReference Include="..\Sandbox.GameInstance\Sandbox.GameInstance.csproj" />
     <ProjectReference Include="..\Sandbox.Menu\Sandbox.Menu.csproj" />
+    <ProjectReference Include="..\Sandbox.SceneRenderer\Sandbox.SceneRenderer.csproj" />
     <ProjectReference Include="..\Sandbox.Tools\Sandbox.Tools.csproj" />
   </ItemGroup>
 

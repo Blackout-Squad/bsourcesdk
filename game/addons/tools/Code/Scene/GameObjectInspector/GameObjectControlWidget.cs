@@ -11,6 +11,8 @@ public class GameObjectControlWidget : ControlWidget
 
 	public bool ShowFullName { get; set; } = true;
 
+	public string MissingName { get; set; } = "None (GameObject)";
+
 	public GameObjectControlWidget( SerializedProperty property ) : base( property )
 	{
 		if ( !property.IsEditable )
@@ -87,7 +89,7 @@ public class GameObjectControlWidget : ControlWidget
 		if ( SerializedProperty.IsMultipleDifferentValues )
 		{
 			Paint.SetPen( Theme.MultipleValues );
-			Paint.DrawIcon( rect, "panorama_wide_angle_select", 14, TextFlag.LeftCenter );
+			Paint.DrawIcon( rect, "panorama_wide_angle", 14, TextFlag.LeftCenter );
 			rect.Left += 22;
 			Paint.DrawText( rect, "Multiple Values", TextFlag.LeftCenter );
 		}
@@ -96,19 +98,19 @@ public class GameObjectControlWidget : ControlWidget
 			Paint.SetPen( Theme.TextControl.WithAlpha( 0.3f ) );
 			Paint.DrawIcon( rect, "radio_button_unchecked", 14, TextFlag.LeftCenter );
 			rect.Left += 22;
-			Paint.DrawText( rect, "None (GameObject)", TextFlag.LeftCenter );
+			Paint.DrawText( rect, MissingName, TextFlag.LeftCenter );
 		}
 		else if ( go is PrefabScene )
 		{
 			Paint.SetPen( Theme.Blue );
-			Paint.DrawIcon( rect, "panorama_wide_angle_select", 14, TextFlag.LeftCenter );
+			Paint.DrawIcon( rect, "panorama_wide_angle", 14, TextFlag.LeftCenter );
 			rect.Left += 22;
 			Paint.DrawText( rect, go.Name, TextFlag.LeftCenter );
 		}
 		else
 		{
 			Paint.SetPen( Theme.Green );
-			Paint.DrawIcon( rect, "panorama_wide_angle_select", 14, TextFlag.LeftCenter );
+			Paint.DrawIcon( rect, "panorama_wide_angle", 14, TextFlag.LeftCenter );
 			rect.Left += 22;
 			Paint.DrawText( rect, BuildName( go ), TextFlag.LeftCenter );
 		}
@@ -211,8 +213,7 @@ public class GameObjectControlWidget : ControlWidget
 
 			if ( picker is GenericPicker genericPicker )
 			{
-				genericPicker.DockManager.AddDock( null, sceneBrowser, DockArea.Inside, DockManager.DockProperty.HideCloseButton
-					| DockManager.DockProperty.DisallowUserDocking | DockManager.DockProperty.DisableDraggableTab );
+				genericPicker.DockManager.AddDock( "Scene Browser", null, sceneBrowser, DockArea.Center );
 				sceneBrowser.ConfirmButton = genericPicker.ConfirmButton;
 				sceneBrowser.OnConfirm = () => picker.Close();
 				if ( go.IsValid() && go is not PrefabScene )

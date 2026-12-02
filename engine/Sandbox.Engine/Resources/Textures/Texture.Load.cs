@@ -1,11 +1,16 @@
 using NativeEngine;
 using Sandbox.Engine;
 using Sandbox.Mounting;
+using Sandbox.Resources;
+using System.Runtime.CompilerServices;
 
 namespace Sandbox;
 
 public partial class Texture
 {
+	// The same image path can name different files in two caller-supplied filesystems.
+	static readonly ConditionalWeakTable<BaseFileSystem, WeakDictionary<string, Texture>> fileImages = new();
+
 	internal static Texture FromNative( ITexture native )
 	{
 		if ( !native.IsStrongHandleValid() )
@@ -56,12 +61,13 @@ public partial class Texture
 	/// </summary>
 	static Texture LoadInternal( BaseFileSystem filesystem, string filepath, bool warnOnMissing = true )
 	{
+		if ( Application.IsShuttingDown ) return null;
 		//if ( Host.IsUnitTest ) return null;
 		if ( string.IsNullOrWhiteSpace( filepath ) ) return null;
 
 		filepath = filepath.Replace( ".vtex_c", ".vtex" );
 
-		if ( Sandbox.Mounting.Directory.TryLoad( filepath, ResourceType.Texture, out object model ) && model is Texture m )
+		if ( Sandbox.Mounting.Directory.TryLoad( filepath, out object model ) && model is Texture m )
 			return m;
 
 		if ( !TextureLoader.ImageUrl.IsAppropriate( filepath ) && !TextureLoader.ImageDataUri.IsAppropriate( filepath ) )
@@ -70,12 +76,29 @@ public partial class Texture
 		if ( filepath.StartsWith( '/' ) )
 			filepath = filepath[1..];
 
+		if ( filesystem is not null && filesystem != GlobalContext.Current.FileMount && !filepath.Contains( ':' ) && TextureLoader.Image.IsAppropriate( filepath ) )
+		{
+			var cache = fileImages.GetOrCreateValue( filesystem );
+			if ( cache.TryGetValue( filepath, out var cached ) && cached.IsValid() )
+				return cached;
+
+			var image = TryToLoad( filesystem, filepath, warnOnMissing );
+			if ( image is null ) return null;
+
+			image.SetResourceIdentity( filepath, image.native.GetGuid() );
+			cache.Set( filepath, image );
+			return image;
+		}
+
 		if ( Find( filepath ) is Texture existing )
 			return existing;
 
 		var tex = TryToLoad( filesystem, filepath, warnOnMissing );
 		if ( tex == null )
 			return null;
+
+		if ( !TextureLoader.ImageDataUri.IsAppropriate( filepath ) )
+			tex.RegisterWeakResourceId( filepath, tex.native.GetGuid() );
 
 		return tex;
 	}
@@ -85,6 +108,24 @@ public partial class Texture
 	/// Try to load a texture.
 	/// </summary>
 	public static Texture Load( string path_or_url, bool warnOnMissing = true ) => LoadInternal( GlobalContext.Current.FileMount, path_or_url, warnOnMissing );
+
+	internal static Texture Load( ResourceId id, bool warnOnMissing = true )
+	{
+		ThreadSafe.AssertIsMainThread();
+
+		if ( id.Guid is Guid guid )
+		{
+			if ( Game.Resources.TryGet<Texture>( guid, out var resource ) )
+				return resource;
+
+			var textureHandle = NativeGlue.Resources.GetTexture( id.Path, guid );
+			var t = FromNative( textureHandle );
+			t?.RegisterWeakResourceId( id.Path, guid );
+			return t;
+		}
+
+		return LoadInternal( GlobalContext.Current.FileMount, id.Path, warnOnMissing );
+	}
 
 	/// <summary>
 	/// Load avatar image of a Steam user (with a certain size if supplied).
@@ -114,39 +155,58 @@ public partial class Texture
 
 	internal static void Hotload( BaseFileSystem filesystem, string filepath )
 	{
-		var existing = Game.Resources.Get<Texture>( filepath );
-		if ( existing is not null )
-		{
-			existing.TryReload( filesystem, existing.ResourcePath );
-		}
-		else if ( filepath.StartsWith( "/" ) && TextureLoader.Image.IsAppropriate( filepath ) )
-		{
-			// Image might have been loaded without '/' so try again without it
-			Hotload( filesystem, filepath[1..] );
-		}
-		else if ( TextureLoader.SvgLoader.IsAppropriate( filepath ) )
+		if ( TextureLoader.SvgLoader.IsAppropriate( filepath ) )
 		{
 			// SVGs can have query parameters appended to them, find the ones
 			// that match and reload with the same parameters
 			var svgPath = filepath.TrimStart( '/' );
-			foreach ( var svgTarget in Game.Resources.FindWeakByPathPrefix<Texture>( svgPath ) )
+			foreach ( var svgTarget in Game.Resources.FindWeakByPathPrefix<Texture>( svgPath ).ToArray() )
 			{
 				svgTarget.TryReload( filesystem, svgTarget.ResourcePath );
 			}
+
+			return;
 		}
+
+		if ( Game.Resources.Get<Texture>( filepath ) is { } existing )
+			existing.TryReload( filesystem, existing.ResourcePath );
 	}
 
 	internal static Texture TryToLoad( BaseFileSystem filesystem, string filepath, bool warnOnMissing = true )
 	{
-		if ( Application.IsUnitTest )
+		if ( Application.IsUnitTest && !Graphics.IsAvailable )
 			return null;
 
 		// if no filesystem provided
 		filesystem ??= GlobalContext.Current.FileMount;
 
-		//
-		// Svg Loader
-		//
+		// Load the Workshop item's thumbnail through Steam.
+		if ( filepath.StartsWith( "workshop://", StringComparison.Ordinal ) )
+			return TextureLoader.WorkshopThumbnail.Load( filepath, warnOnMissing );
+
+		// Project menu artwork is available before the game's assets are mounted. Keep the
+		// qualified path as the texture's identity, but read the image from that project's folder.
+		if ( filepath.StartsWith( "project:" ) )
+		{
+			var separator = filepath.IndexOf( '/' );
+			if ( separator < 0 ) return null;
+
+			var project = Project.FindByIdent( filepath[8..separator] );
+			var image = filepath[(separator + 1)..];
+			if ( project?.FileSystem is null || image.Contains( ':' ) || image.Split( '/' ).Contains( ".." ) ) return null;
+
+			if ( TextureLoader.SvgLoader.IsAppropriate( image ) )
+				return TextureLoader.SvgLoader.Load( project.FileSystem, image, warnOnMissing );
+
+			return TextureLoader.Image.IsAppropriate( image )
+				? TextureLoader.Image.Load( project.FileSystem, image, warnOnMissing )
+				: null;
+		}
+
+		// A thumbnail request may end in an image extension such as .svg or .png.
+		if ( TextureLoader.ThumbLoader.IsAppropriate( filepath ) )
+			return TextureLoader.ThumbLoader.Load( filepath );
+
 		if ( TextureLoader.SvgLoader.IsAppropriate( filepath ) )
 		{
 			return TextureLoader.SvgLoader.Load( filesystem, filepath, warnOnMissing );
@@ -192,24 +252,14 @@ public partial class Texture
 			return TextureLoader.Avatar.Load( filepath );
 		}
 
-		//
-		// Thumb loader
-		//
-		if ( TextureLoader.ThumbLoader.IsAppropriate( filepath ) )
-		{
-			return TextureLoader.ThumbLoader.Load( filepath );
-		}
-
 		//Precache.Add( filename );
 
 		//
 		// Try to load from engine, which will worst case give us an error texture
 		//
 		ThreadSafe.AssertIsMainThread();
-		var textureHandle = NativeGlue.Resources.GetTexture( filepath );
-		var t = FromNative( textureHandle );
-		t?.RegisterWeakResourceId( filepath );
-		return t;
+		var textureHandle = NativeGlue.Resources.GetTexture( filepath, Guid.Empty );
+		return FromNative( textureHandle );
 	}
 
 	/// <summary>

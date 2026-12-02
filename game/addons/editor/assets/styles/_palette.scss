@@ -1,0 +1,36 @@
+//
+// The Panel editor uses this palette by default. The light theme uses the $l- colours.
+//
+$ground: #141718;
+$surface: #292d2e;
+$raised: #1d2021;
+$raised-hover: #353a39;
+$line: #414644;
+$text: #eff0ea;
+$text-muted: #b3bab7;
+$text-faint: #939d98;
+$accent: #80baff;
+$accent-hover: #a2cdff;
+$accent-active: #639fea;
+$brand-blue: #3273eb;
+$on-accent: #102537;
+$selection: #304c69;
+$sidebar: #202224;
+$chrome: #282b2b;
+$track: #555e5c;
+$danger: #e2314a;
+$positive: #3dbe64;
+
+$l-ground: #f4f5f7;
+$l-surface: #ffffff;
+$l-raised: #eceef1;
+$l-raised-hover: #e2e5ea;
+$l-line: #d9dce1;
+$l-text: #16181d;
+$l-text-muted: #5c6370;
+$l-text-faint: #8a9099;
+$l-positive: #2f9e55;
+
+// Docked tool surfaces sit above the common workspace background.
+$dock-surface: $surface;
+$dock-light-surface: $l-surface;

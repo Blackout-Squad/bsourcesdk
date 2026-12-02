@@ -19,7 +19,7 @@ public enum MessageId : ushort
 	PackageChanged = 5003,
 	PackageUpdate = 5004,
 	PackageViewsChanged = 5005,
-	PackageReviewPosted = 5006,
+	// 5006 was used for package review notifications.
 
 	ClientAchievementUnlocked = 6001,
 
@@ -32,4 +32,14 @@ public enum MessageId : ushort
 
 	ClientAccountEdited = 9000,
 	ClientServiceLinked = 9001,
+
+	/// <summary>
+	/// The live tally for a game jam category and round changed.
+	/// </summary>
+	JamVotesChanged = 10000,
+
+	/// <summary>
+	/// One news post became publicly available.
+	/// </summary>
+	NewsPublished = 11000,
 }

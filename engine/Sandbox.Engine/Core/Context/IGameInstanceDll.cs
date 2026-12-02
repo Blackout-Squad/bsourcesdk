@@ -30,13 +30,14 @@ internal unsafe interface IGameInstanceDll
 	//
 	// Game Menu Shit
 	//
-	public Task<bool> LoadGamePackageAsync( string ident, GameLoadingFlags flags, CancellationToken ct );
+	public Task<bool> LoadGamePackageAsync( string ident, GameLoadingFlags flags, CancellationToken ct, bool solo = false );
+	public bool IsSoloLaunch => false;
 
 	//
 	// Scene
 	//
-	public IDisposable PushScope();
-	public void EditorPlay(); // play game button pressed in editor
+	public ScenePushScope PushScope();
+	public bool EditorPlay(); // play game button pressed in editor
 
 	//
 	// Network
@@ -45,6 +46,11 @@ internal unsafe interface IGameInstanceDll
 	GameNetworkSystem CreateGameNetworking( NetworkSystem system );
 	Task<GameNetworkSystem> CreateGameNetworkingAsync( NetworkSystem system );
 	public void InstallNetworkTables( NetworkSystem system );
+
+	/// <summary>
+	/// We took over as host; adopt anything mirrored from the previous host.
+	/// </summary>
+	public void OnBecameHost() { }
 	public Task<bool> LoadNetworkTables( NetworkSystem system );
 
 	/// <summary>
@@ -64,11 +70,6 @@ internal unsafe interface IGameInstanceDll
 	/// Get the replicated var value from the host
 	/// </summary>
 	public bool TryGetReplicatedVarValue( string name, out string value );
-
-	/// <summary>
-	/// Load the assemblies from this package into the current game instance
-	/// </summary>
-	public Task LoadPackageAssembliesAsync( Package package );
 }
 
 [Flags]
@@ -93,5 +94,11 @@ public enum GameLoadingFlags
 	/// Set if this is a developer session. It started from an editor session and as such we shouldn't load
 	/// assemblies from the package, they should be loaded from the Network Tables instead.
 	/// </summary>
-	Developer = 8
+	Developer = 8,
+
+	/// <summary>
+	/// Open the game on its <c>MenuScene</c>, if it has one, rather than its startup scene. It starts when it changes
+	/// scene.
+	/// </summary>
+	Menu = 16
 }

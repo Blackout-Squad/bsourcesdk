@@ -61,6 +61,10 @@ public static class SceneEditorMenus
 		}
 	}
 
+	/// <summary>Creates a scene-local linked group from the selection.</summary>
+	[Menu( "Editor", "Scene/Create Instance", "view_in_ar" )]
+	public static void CreateInstance() => SceneEditorSession.Active?.CreateInstance();
+
 	[Menu( "Editor", "Scene/Create Group" )]
 	[Shortcut( "editor.group", "CTRL+SHIFT+G" )]
 	public static void Group()
@@ -112,7 +116,7 @@ public static class SceneEditorMenus
 					nextSelect = nextSelect.GetNextSibling( false );
 
 				for ( var p = lastSelected.Parent; !nextSelect.IsValid() && p.IsValid(); p = p.Parent )
-					if ( !p.Flags.Contains( GameObjectFlags.Hidden ) )
+					if ( p is not Scene && !p.Flags.Contains( GameObjectFlags.Hidden ) )
 						nextSelect = p;
 
 				if ( SceneEditorSession.Active.Selection.Contains( lastSelected ) )
@@ -201,7 +205,7 @@ public static class SceneEditorMenus
 		{
 			foreach ( var go in gos )
 			{
-				go.WorldPosition = go.WorldPosition.SnapToGrid( gridSpacing );
+				go.WorldPosition = WorkPlane.Snap( WorkPlane.Current, go.WorldPosition, gridSpacing );
 			}
 		}
 
@@ -334,7 +338,9 @@ public static class SceneEditorMenus
 	[Shortcut( "gameObject.nudge-right", "ALT+RIGHT" )]
 	public static void NudgeRight() => Nudge( Vector2.Right );
 
-	private static void Nudge( Vector2 direction )
+	internal static void DuplicateNudge( Vector2 direction ) => Nudge( direction, true );
+
+	private static void Nudge( Vector2 direction, bool duplicate = false )
 	{
 		using var scope = SceneEditorSession.Scope();
 
@@ -349,8 +355,16 @@ public static class SceneEditorMenus
 			return;
 
 		var gos = EditorScene.Selection.OfType<GameObject>();
-		using ( SceneEditorSession.Active.UndoScope( "Nudge Object(s)" ).WithGameObjectChanges( gos, GameObjectUndoFlags.Properties ).Push() )
+		using ( duplicate
+			? SceneEditorSession.Active.UndoScope( "Duplicate Object(s)" ).WithGameObjectCreations().Push()
+			: SceneEditorSession.Active.UndoScope( "Nudge Object(s)" ).WithGameObjectChanges( gos, GameObjectUndoFlags.Properties ).Push() )
 		{
+			if ( duplicate )
+			{
+				DuplicateInternal();
+				gos = EditorScene.Selection.OfType<GameObject>();
+			}
+
 			var gizmoInstance = lastSelectedViewportWidget.GizmoInstance;
 
 			var rotation = Rotation.Identity;
@@ -373,6 +387,8 @@ public static class SceneEditorMenus
 	[Shortcut( "editor.clear-selection", "ESC" )]
 	public static void DeselectAll()
 	{
+		if ( SceneViewWidget.Current?.Tools.CurrentTool?.CancelBoxSelection() == true ) return;
+
 		using ( SceneEditorSession.Active.UndoScope( "Deselect All" ).Push() )
 		{
 			EditorScene.Selection.Clear();
@@ -416,10 +432,8 @@ public static class SceneEditorMenus
 					SceneUtility.MakeIdGuidsUnique( prefabInstanceJson, gameObject.Id );
 					gameObject.Clear();
 					var originalTransform = gameObject.WorldTransform;
-					var originalName = gameObject.Name;
 					gameObject.Deserialize( prefabInstanceJson );
 					gameObject.WorldTransform = originalTransform;
-					gameObject.Name = originalName;
 				}
 			}
 		};
@@ -440,7 +454,7 @@ public static class SceneEditorMenus
 			return;
 
 		using ( SceneEditorSession.Active.UndoScope( "Hide Selected Object(s)" )
-			.WithGameObjectChanges( gos, GameObjectUndoFlags.All )
+			.WithGameObjectChanges( gos, GameObjectUndoFlags.Properties )
 			.Push() )
 		{
 			foreach ( var go in gos )
@@ -464,7 +478,7 @@ public static class SceneEditorMenus
 			return;
 
 		using ( SceneEditorSession.Active.UndoScope( "Unhide All Object(s)" )
-			.WithGameObjectChanges( hiddenObjects, GameObjectUndoFlags.All )
+			.WithGameObjectChanges( hiddenObjects, GameObjectUndoFlags.Properties )
 			.Push() )
 		{
 			foreach ( var go in hiddenObjects ) go.Tags.Remove( "hidden" );
@@ -482,7 +496,7 @@ public static class SceneEditorMenus
 			return;
 
 		using ( SceneEditorSession.Active.UndoScope( "Toggle Visibility" )
-			.WithGameObjectChanges( gos, GameObjectUndoFlags.All )
+			.WithGameObjectChanges( gos, GameObjectUndoFlags.Properties )
 			.Push() )
 		{
 			var anyVisible = gos.Any( x => !x.Tags.Has( "hidden" ) );
@@ -521,7 +535,7 @@ public static class SceneEditorMenus
 			return;
 
 		using ( SceneEditorSession.Active.UndoScope( "Isolate Selection" )
-			.WithGameObjectChanges( changedObjects, GameObjectUndoFlags.All )
+			.WithGameObjectChanges( changedObjects, GameObjectUndoFlags.Properties )
 			.Push() )
 		{
 			foreach ( var go in changedObjects )

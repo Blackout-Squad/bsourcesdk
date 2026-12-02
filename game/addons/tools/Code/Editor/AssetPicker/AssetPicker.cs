@@ -12,6 +12,11 @@ public abstract class AssetPicker : Dialog
 		public bool EnableCloud { get; set; } = true;
 
 		/// <summary>
+		/// Allows searching and selecting assets from mounted games
+		/// </summary>
+		public bool EnableMounts { get; set; } = true;
+
+		/// <summary>
 		/// Cloud assets will be shown in a separate tab
 		/// </summary>
 		public bool SeparateCloudTab { get; set; } = true;
@@ -25,6 +30,11 @@ public abstract class AssetPicker : Dialog
 		/// Pass-thru of additioanl types requested from native that aren't the primary resource type
 		/// </summary>
 		public List<AssetType> AdditionalTypes { get; internal set; }
+
+		/// <summary>
+		/// Hides source images when a texture that uses them appears in the same results.
+		/// </summary>
+		public bool HideTextureSourceImages { get; set; }
 
 		public PickerOptions() { }
 	}
@@ -43,6 +53,13 @@ public abstract class AssetPicker : Dialog
 	/// A package was picked. The asset picker will be closed after this.
 	/// </summary>
 	public Action<Package> OnPackagePicked { get; set; }
+
+	/// <summary>
+	/// A Workshop item was picked. The asset picker will be closed after this.
+	/// </summary>
+	public Action<ulong> OnWorkshopItemPicked { get; set; }
+
+	internal Action OnPickerClosed { get; set; }
 
 	public AssetType AssetType { get; init; }
 
@@ -70,11 +87,18 @@ public abstract class AssetPicker : Dialog
 	public override void OnDestroyed()
 	{
 		base.OnDestroyed();
+		OnPickerClosed?.Invoke();
 		EditorUtility.StopAssetSound();
 	}
 
 	public void SetSelection( string resource )
 	{
+		if ( ulong.TryParse( resource, out var workshopId ) )
+		{
+			SetSelection( workshopId );
+			return;
+		}
+
 		Asset asset = AssetSystem.FindByPath( resource );
 		if ( asset is null && Package.TryGetCached( resource, out Package package ) )
 		{
@@ -124,7 +148,16 @@ public abstract class AssetPicker : Dialog
 			if ( !AssetSystem.IsCloudInstalled( package ) )
 			{
 				Hide();
-				a = await AssetSystem.InstallAsync( package.FullIdent );
+				try
+				{
+					a = await AssetSystem.InstallAsync( package.FullIdent );
+				}
+				catch ( AggregateException ex )
+				{
+					Log.Error( ex, $"Failed to install package: {package.FullIdent}" );
+					if ( IsValid ) Show();
+					return;
+				}
 				if ( a is null )
 				{
 					Log.Error( $"Failed to install package: {package.FullIdent}" );
@@ -153,7 +186,22 @@ public abstract class AssetPicker : Dialog
 	public virtual void SetSelection( Asset asset ) { }
 	public virtual void SetSelection( Package package ) { }
 
+	/// <summary>
+	/// The current value is a Workshop item.
+	/// </summary>
+	public virtual void SetSelection( ulong workshopId ) { }
+
 	public virtual void SetSearchText( string value ) { }
+
+	internal void ApplyHint( SerializedProperty property )
+	{
+		if ( property is null || !property.TryGetAttribute<AssetHintAttribute>( out var hint ) ) return;
+
+		if ( hint.PreferThumbnails && this is GenericPicker picker )
+			picker.AssetBrowser.UseThumbnailDefault();
+
+		SetSearchText( hint.Pattern );
+	}
 
 	// --
 

@@ -1,9 +1,6 @@
 using BlowoutTeamSoft.Engine.Interfaces.AI;
-using DotRecast.Detour;
-using DotRecast.Detour.Crowd;
 using Sandbox.Engine.Resources;
 using Sandbox.Navigation;
-using System.Buffers;
 
 namespace Sandbox;
 
@@ -114,6 +111,20 @@ public sealed class NavMeshAgent : Component, IBlowoutAiNavigationAgent
 	public bool AllowDefaultArea { get; set; } = true;
 
 	/// <summary>
+	/// Can the agent take links of every type? When false it takes plain links and the types in <see cref="AllowedLinkTypes"/> only.
+	/// </summary>
+	[Group( "Constraints" )]
+	[Property]
+	public bool AllowAllLinkTypes { get; set; } = true;
+
+	/// <summary>
+	/// The link types the agent may take when <see cref="AllowAllLinkTypes"/> is false. Empty means plain links only.
+	/// </summary>
+	[Group( "Constraints" )]
+	[Property, ShowIf( nameof( AllowAllLinkTypes ), false )]
+	public HashSet<NavMeshLinkType> AllowedLinkTypes { get; set; } = new();
+
+	/// <summary>
 	/// Should the agent automatically traverse links when it reaches them? Or do you want to implement your own link traversal logic?
 	/// </summary>
 	[Group( "Constraints" )]
@@ -147,523 +158,276 @@ public sealed class NavMeshAgent : Component, IBlowoutAiNavigationAgent
 		}
 	} = 0.25f;
 
-	/// <summary>
-	/// Updated  with the agent's position, even if UpdatePosition is false
-	/// </summary>
-	public Vector3 AgentPosition => agentInternal == null ? WorldPosition : NavMesh.FromNav( agentInternal.npos );
+	internal SimulationAgent agentInternal;
+	private Nav.NavFilter capturedFilter;
+	internal float groundTraceZ;
+	internal TimeUntil timeUntilNextGroundTrace;
 
-	/// <summary>
-	/// Gets the current target position for the agent, if one is set.
-	/// </summary>
-	public Vector3? TargetPosition => !IsNavigating ? null : NavMesh.FromNav( agentInternal.targetPos );
+	/// <summary>The current simulated position, including when UpdatePosition is false.</summary>
+	public Vector3 AgentPosition => agentInternal is { } agent ? agent.State.Position : WorldPosition;
+	/// <summary>The requested target, or null when stopped.</summary>
+	public Vector3? TargetPosition => agentInternal?.RawState is { Status: not (Nav.AgentStatus.Free or Nav.AgentStatus.Idle or Nav.AgentStatus.Arrived) } state ? (Vector3)state.Target : null;
+	/// <summary>True while the agent follows a route. False once it has arrived, also at the end of a route that stops short of the target.</summary>
+	public bool IsNavigating => agentInternal is { Removed: false } agent && agent.RawState.Status is Nav.AgentStatus.Moving or Nav.AgentStatus.OnLink;
+	public Vector3 WishVelocity => agentInternal is { } agent ? agent.RawState.DesiredVelocity : default;
+
+	// For an agent its owner moves: the wish steered round neighbours and walls, at the agent's own acceleration and turn rate
+	internal Vector3 SteeredVelocity => agentInternal is { } agent ? agent.RawState.SteeredVelocity : default;
+
+	// For an agent its owner moves: how far separation pushes it out of its neighbours this step, to move it by once
+	internal Vector3 Push => agentInternal is { } agent ? agent.RawState.Push : default;
 
 	public Vector3 Velocity
 	{
-		get => agentInternal == null ? default : NavMesh.FromNav( agentInternal.vel );
-		set
-		{
-			if ( agentInternal is null ) return;
-
-			agentInternal.vel = NavMesh.ToNav( value );
-		}
+		get => agentInternal is { } agent ? agent.RawState.Velocity : default;
+		set => agentInternal?.SetVelocity( value );
 	}
 
-	/// <summary>
-	/// The velocity the agent would like to move at, you can pass this into a PlayerController.
-	/// </summary>
-	public Vector3 WishVelocity
-	{
-		get => agentInternal == null ? default : NavMesh.FromNav( agentInternal.dvel );
-	}
+	// For an agent its owner moves: how it really moves after something other than following SteeredVelocity changed it, for the next crowd step
+	internal void ReportVelocity( Vector3 velocity ) => agentInternal?.SetVelocity( velocity, hold: false );
 
-	/// <summary>
-	/// Returns true if the agent is currently navigating to a target.
-	/// </summary>
-	public bool IsNavigating => agentInternal != null &&
-								agentInternal.targetState == DtMoveRequestState.DT_CROWDAGENT_TARGET_VALID &&
-								(agentInternal.state == DtCrowdAgentState.DT_CROWDAGENT_STATE_WALKING ||
-								 agentInternal.state == DtCrowdAgentState.DT_CROWDAGENT_STATE_OFFMESH);
+	/// <summary>Explicitly repositions the simulated agent. Runtime GameObject transforms do not move it.</summary>
+	public void SetAgentPosition( Vector3 position ) => agentInternal?.SetPosition( position );
+	public void MoveTo( Vector3 targetPosition ) => agentInternal?.MoveTo( targetPosition );
+	public void Stop() => agentInternal?.Stop();
+	/// <summary>Ends custom link traversal at the current AgentPosition and resumes navigation.</summary>
+	public void CompleteLinkTraversal() => agentInternal?.CompleteLink();
 
-	/// <summary>
-	/// Updated by <see cref="NavMeshGameSystem"/>
-	/// </summary>
-	internal float groundTraceZ = 0.0f;
-
-	/// <summary>
-	/// Rate Limiter for ground traces
-	/// </summary>
-	internal TimeUntil timeUntilNextGroundTrace = 0.0f;
-
-	/// <summary>
-	/// If you want to move the agent from one position to another
-	/// </summary>
-	public void SetAgentPosition( Vector3 position )
-	{
-		if ( agentInternal is null )
-			return;
-
-		Scene.NavMesh.crowd.SetAgentPosition( agentInternal, NavMesh.ToNav( position ) );
-	}
-
-	internal DtCrowdAgent agentInternal;
-
-	/// <summary>
-	/// Navigate to the position
-	/// </summary>
-	public void MoveTo( Vector3 targetPosition )
-	{
-		if ( agentInternal is null )
-		{
-			return;
-		}
-
-		var foundTarget = Scene.NavMesh.query.FindNearestPoly( NavMesh.ToNav( targetPosition ), new Vector3( 256, 256, 256 ), DtQueryNoOpFilter.Shared, out var targetPoly, out var targetPos, out _ );
-		if ( foundTarget.Failed() || targetPoly == 0 )
-		{
-			return;
-		}
-
-		// people tend to spam call this function
-		// which leads to a lot of replans messing with the pathfinding
-		// so we only request if we need to
-		if ( agentInternal.targetState == DtMoveRequestState.DT_CROWDAGENT_TARGET_FAILED ||
-			 agentInternal.targetState == DtMoveRequestState.DT_CROWDAGENT_TARGET_NONE ||
-			 !agentInternal.targetPos.AlmostEqual( targetPos, 1 ) )
-		{
-			Scene.NavMesh.crowd.RequestMoveTarget( agentInternal, targetPoly, targetPos );
-		}
-	}
-
-	/// <summary>
-	/// Assigns a precalculated path for the agent to follow.
-	/// The agent will attempt to follow the path, but may adjust its movement to avoid obstacles or other agents.
-	/// If the path becomes invalid during navigation, it may be recalculated completely.
-	/// </summary>
+	/// <summary>Assigns a path calculated on this navmesh. The agent joins it where it stands, or by a short search when it stands beside it.</summary>
 	public void SetPath( NavMeshPath path )
 	{
-		if ( !path.IsValid() )
-		{
-			Log.Warning( "Cannot use Invalid path in Agent.SetPath" );
-			return;
-		}
-
-		if ( path.Points[0].Position.DistanceSquared( AgentPosition ) > Radius * Radius * 4 )
-		{
-			Log.Warning( "The path provided to Agent.SetPath needs to start close to the agents position" );
-			return;
-		}
-
-		agentInternal.targetRef = path.Polygons[^1];
-		agentInternal.targetPos = NavMesh.ToNav( path.Points[^1].Position );
-		agentInternal.corridor.SetCorridor( NavMesh.ToNav( path.Points[^1].Position ), path.Polygons );
-		agentInternal.boundary.Reset();
-		agentInternal.partial = false;
-
-		agentInternal.targetState = DtMoveRequestState.DT_CROWDAGENT_TARGET_VALID;
-		agentInternal.targetReplanWaitTime = 0;
-		agentInternal.timeSinceLastTargetReplan = 0;
+		if ( path.IsValid && path.Polygons is { Length: > 0 } ) agentInternal?.SetPath( path );
 	}
 
-	/// <summary>
-	/// Returns the agent's current path as a NavMeshPath. This is not free, so avoid calling it every frame.
-	/// </summary>
-	/// <returns>A NavMeshPath containing the agent's current path information.</returns>
-	public NavMeshPath GetPath()
-	{
-		NavMeshPath result = new();
-
-		if ( agentInternal == null ||
-			agentInternal.corridor == null ||
-			agentInternal.targetState != DtMoveRequestState.DT_CROWDAGENT_TARGET_VALID )
-		{
-			result.Status = NavMeshPathStatus.PathNotFound;
-			return result;
-		}
-
-		// Get the polygon path from the agent's corridor
-		result.Polygons = [.. agentInternal.corridor.GetPath()];
-
-		if ( result.Polygons.Count == 0 )
-		{
-			result.Status = NavMeshPathStatus.PathNotFound;
-			return result;
-		}
-
-		// Get start and end positions
-		var startLocation = NavMesh.ToNav( AgentPosition );
-		var targetLocation = agentInternal.targetPos;
-
-		// Calculate the straight path through the polygons
-		var straightPathCache = ArrayPool<DtStraightPath>.Shared.Rent( 4096 );
-		var dtStatus = Scene.NavMesh.query.FindStraightPath(
-			startLocation,
-			targetLocation,
-			result.Polygons,
-			result.Polygons.Count,
-			straightPathCache,
-			out var filledPointCount,
-			straightPathCache.Length,
-			0 );
-
-		if ( dtStatus.Failed() )
-		{
-			ArrayPool<DtStraightPath>.Shared.Return( straightPathCache );
-			result.Status = NavMeshPathStatus.PathNotFound;
-			return result;
-		}
-
-		// Convert the straight path points to NavMeshPathPoints
-		var points = new List<NavMeshPathPoint>( filledPointCount );
-		for ( int i = 0; i < filledPointCount; i++ )
-		{
-			points.Add( new NavMeshPathPoint { Position = NavMesh.FromNav( straightPathCache[i].pos ) } );
-		}
-		ArrayPool<DtStraightPath>.Shared.Return( straightPathCache );
-		result.Points = points;
-
-		// Determine path status
-		if ( agentInternal.partial )
-		{
-			result.Status = NavMeshPathStatus.Partial;
-		}
-		else
-		{
-			result.Status = NavMeshPathStatus.Complete;
-		}
-
-		return result;
-	}
-
-	public void Move( System.Numerics.Vector3 velocity )
-	{
-		Velocity = velocity;
-	}
-
-	public void Warp( System.Numerics.Vector3 position )
-	{
-		SetAgentPosition( position );
-	}
-
-	/// <summary>
-	/// Stop moving, or whatever we're doing
-	/// </summary>
-	public void Stop()
-	{
-		if ( agentInternal is null )
-			return;
-
-		agentInternal.animation.active = false;
-		agentInternal.state = DtCrowdAgentState.DT_CROWDAGENT_STATE_WALKING;
-		Scene.NavMesh.crowd.ResetMoveTarget( agentInternal );
-	}
-
-	/// <summary>
-	/// Finish link traversal, must be called after traversing a link if AutoTraverseLinks is false.
-	/// </summary>
-	public void CompleteLinkTraversal()
-	{
-		if ( agentInternal is null )
-			return;
-
-		Scene.NavMesh.crowd.CompleteLink( agentInternal );
-	}
+	public NavMeshPath GetPath() => agentInternal?.GetPath() ?? new() { Status = NavMeshPathStatus.PathNotFound };
 
 	protected override void OnEnabled()
 	{
-		Transform.OnTransformChanged += OnTransformChanged;
 		Scene.NavMesh.OnInit += OnNavMeshInit;
-
-		if ( Scene.NavMesh == null || Scene.NavMesh.crowd == null )
-		{
-			return;
-		}
-
-		OnNavMeshInit();
-	}
-
-	private DtCrowdAgentParams CreateAgentParams()
-	{
-		DtCrowdAgentParams agentParams = new DtCrowdAgentParams();
-		agentParams.radius = Radius;
-		agentParams.height = Height;
-		agentParams.maxAcceleration = Acceleration;
-		agentParams.maxSpeed = MaxSpeed;
-		agentParams.collisionQueryRange = agentParams.radius * 16.0f;
-		agentParams.separationWeight = Separation * 12f;
-		agentParams.updateFlags = DtCrowdAgentUpdateFlags.DT_CROWD_ANTICIPATE_TURNS | DtCrowdAgentUpdateFlags.DT_CROWD_OBSTACLE_AVOIDANCE | DtCrowdAgentUpdateFlags.DT_CROWD_SEPARATION | DtCrowdAgentUpdateFlags.DT_CROWD_OPTIMIZE_TOPO;
-		agentParams.obstacleAvoidanceType = 0;
-		agentParams.filter = new NavMeshQueryFilter( Scene.NavMesh, this );
-		agentParams.userData = this;
-		agentParams.autoTraverseOffMeshLink = AutoTraverseLinks;
-		return agentParams;
+		if ( Scene.NavMesh.Simulation is not null ) OnNavMeshInit();
 	}
 
 	protected override void OnDisabled()
 	{
-		Transform.OnTransformChanged -= OnTransformChanged;
 		Scene.NavMesh.OnInit -= OnNavMeshInit;
-
-		if ( agentInternal is null )
-			return;
-
-		Scene.NavMesh.crowd.RemoveAgent( agentInternal );
+		agentInternal?.Owner.Remove( agentInternal );
 		agentInternal = null;
+		CurrentLinkTraversal = null;
+	}
+
+	// The engine takes any size, speed and separation, the library refuses what it cannot work with:
+	// sizes go up to the least the navmesh gives an agent, speeds up to 0, separation into 0 to 1.
+	private Nav.AgentParams CreateAgentSettings()
+	{
+		static float AtLeast( float value, float least ) => value > least && float.IsFinite( value ) ? value : least;
+
+		capturedFilter = Scene.NavMesh.CreateFilter( this );
+		return new()
+		{
+			Radius = AtLeast( Radius, NavMesh.LeastAgentSize ),
+			Height = AtLeast( Height, NavMesh.LeastAgentSize ),
+			MaxSpeed = AtLeast( MaxSpeed, 0 ),
+			Acceleration = AtLeast( Acceleration, 0 ),
+			Separation = Separation > 0 ? MathF.Min( Separation, 1 ) : 0,
+			AutoLinks = AutoTraverseLinks,
+			// An agent without a speed of its own is moved by its owner
+			Mode = MovedByOwner ? Nav.AgentMode.Steered : MaxSpeed <= 0 ? Nav.AgentMode.Planned : Nav.AgentMode.Moved,
+			Filter = capturedFilter
+		};
 	}
 
 	void UpdateAgentParameters()
 	{
-		if ( agentInternal is null )
-			return;
-
-		Scene.NavMesh.crowd.UpdateAgentParameters( agentInternal, CreateAgentParams() );
+		if ( agentInternal is not null ) agentInternal.Options = CreateAgentSettings();
 	}
 
-	protected override void DrawGizmos()
+	private void OnNavMeshInit()
 	{
-		if ( Gizmo.IsSelected )
-		{
-			Gizmo.Transform = new Transform( AgentPosition, WorldRotation );
-
-			Gizmo.Draw.Color = Color.Orange.WithAlpha( 0.8f );
-			Gizmo.Draw.SolidCylinder( 0, Vector3.Up * Height, Radius );
-
-			Gizmo.Draw.Color = Color.Orange;
-			Gizmo.Draw.LineCylinder( 0, Vector3.Up * Height, Radius, Radius, 16 );
-
-			for ( int i = 0; i < 2000; i += 20 )
-			{
-				var pos = GetLookAhead( i );
-				pos = Gizmo.Transform.PointToLocal( pos );
-				Gizmo.Draw.LineBBox( BBox.FromPositionAndSize( pos, 5 ) );
-			}
-		}
+		var target = TargetPosition;
+		agentInternal?.Owner.Remove( agentInternal );
+		agentInternal = Scene.NavMesh.Simulation.Add( this, WorldPosition, CreateAgentSettings() );
+		groundTraceZ = WorldPosition.z;
+		if ( target is Vector3 position ) MoveTo( position );
 	}
 
 	[Obsolete]
 	public bool SyncAgentPosition { get; set; } = true;
 
 	/// <summary>
-	/// Emitted when the agent enters a link.
+	/// Something else moves the agent, such as physics, and sets its position every tick. The crowd still plans for it,
+	/// steers it round neighbours and walls into <see cref="SteeredVelocity"/> for the owner to follow, and never moves it.
 	/// </summary>
+	internal bool MovedByOwner
+	{
+		get;
+		set
+		{
+			if ( field == value ) return;
+			field = value;
+			UpdateAgentParameters();
+		}
+	}
 	public Action LinkEnter { get; set; }
-
-	/// <summary>
-	/// Emitted when the agent exits a link.
-	/// </summary>
 	public Action LinkExit { get; set; }
+	public bool IsTraversingLink => CurrentLinkTraversal.HasValue;
 
-	/// <summary>
-	/// Returns true if the agent is currently traversing a link.
-	/// </summary>
-	public bool IsTraversingLink => CurrentLinkTraversal != null;
-
-	public float AngularSpeed => throw new NotImplementedException();
-
-	System.Numerics.Vector3 IBlowoutAiNavigationAgent.Velocity => Velocity;
-
-	public float Speed { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
-
-	System.Numerics.Vector3 IBlowoutAiNavigationAgent.WorldPosition => WorldPosition;
-
-	/// <summary>
-	/// Holds information about the current link the agent is traversing.
-	/// </summary>
 	public readonly record struct LinkTraversalData
 	{
-		/// <summary>
-		/// The start position of the traversal.
-		/// Depending on the direction traversing,
-		/// this is either LinkComponent.WorldStartPositionOnNavMesh or LinkComponent.WorldEndPositionOnNavMesh.
-		/// </summary>
-		public readonly Vector3 LinkEnterPosition { init; get; }
+		public Vector3 LinkEnterPosition { get; init; }
+		public Vector3 LinkExitPosition { get; init; }
+		public Vector3 AgentInitialPosition { get; init; }
+		public NavMeshLink LinkComponent { get; init; }
+		/// <summary>The type of the link being crossed, null for a plain link.</summary>
+		public NavMeshLinkType Type { get; init; }
+	}
+	public LinkTraversalData? CurrentLinkTraversal;
 
-		/// <summary>
-		/// The end position of the traversal. Where the agent should exit.
-		/// Depending on the direction traversing,
-		/// this is either LinkComponent.WorldStartPositionOnNavMesh or LinkComponent.WorldEndPositionOnNavMesh.
-		/// </summary>
-		public readonly Vector3 LinkExitPosition { init; get; }
+	// The link the agent stands at until it is free. It is on the link in the crowd, held there.
+	internal NavMeshLink waitingFor;
 
-		/// <summary>
-		/// The position at which the agent entered the link.
-		/// </summary>
-		public readonly Vector3 AgentInitialPosition { init; get; }
+	// Called right after the navigation update in which the agent entered or left a link
+	internal void LinkChanged( in Nav.AgentState state, NavMeshLink link )
+	{
+		// Left the link it waited for without crossing it: there is nothing to exit
+		if ( waitingFor is not null ) ReleaseLink();
+		else ExitLink();
 
-		/// <summary>
-		/// The Link component that the agent is traversing.
-		/// May be null if the agent is traversing a link created without a NavMeshLink component.
-		/// </summary>
-		public readonly NavMeshLink LinkComponent { init; get; }
+		if ( state.Link < 0 ) return;
+
+		// First come, first served: an agent arriving while others wait queues behind them
+		if ( link.IsValid() && link.Occupancy == NavMeshLinkOccupancy.OneAtATime && (link.IsOccupied || link.queued > 0) )
+		{
+			waitingFor = link;
+			link.queued++;
+			agentInternal.Owner.Waiting.Add( this );
+			agentInternal.Held = true;
+			return;
+		}
+
+		EnterLink( state, link );
 	}
 
-	/// <summary>
-	/// Information about the current link traversal.
-	/// </summary>
-	public LinkTraversalData? CurrentLinkTraversal;
+	// The link it waited for is free
+	internal void StartWaitedLink()
+	{
+		var link = waitingFor;
+		ReleaseLink();
+		var state = agentInternal.State;
+		if ( state.Link >= 0 ) EnterLink( state, link );
+	}
+
+	// The link it waited for is gone: it leaves the link where it stands and plans without it
+	internal void StopWaiting()
+	{
+		ReleaseLink();
+		agentInternal?.CompleteLink();
+	}
+
+	// The link it crosses is gone: it stops crossing where it stands
+	internal void AbandonLink()
+	{
+		agentInternal?.CompleteLink();
+		ExitLink();
+	}
+
+	// Gives up the link the agent waits for or crosses, without callbacks
+	internal void ReleaseLink()
+	{
+		if ( waitingFor is { } link )
+		{
+			link.queued--;
+			waitingFor = null;
+			agentInternal?.Owner.Waiting.Remove( this );
+			if ( agentInternal is not null ) agentInternal.Held = false;
+		}
+		CurrentLinkTraversal?.LinkComponent?.occupants?.Remove( this );
+	}
+
+	private void ExitLink()
+	{
+		if ( CurrentLinkTraversal is not LinkTraversalData previous ) return;
+		ReleaseLink();
+		CurrentLinkTraversal = null;
+		try
+		{
+			LinkExit?.Invoke();
+			if ( previous.LinkComponent.IsValid() ) previous.LinkComponent.TriggetExited( this );
+		}
+		catch ( Exception e ) { Log.Error( e, $"Exception when calling 'LinkExit' on {this}" ); }
+	}
+
+	private void EnterLink( in Nav.AgentState state, NavMeshLink link )
+	{
+		if ( link.IsValid() ) (link.occupants ??= new()).Add( this );
+		CurrentLinkTraversal = new() { LinkEnterPosition = state.LinkStart, LinkExitPosition = state.LinkEnd, AgentInitialPosition = state.LinkEntry, LinkComponent = link, Type = link?.Type };
+		try
+		{
+			LinkEnter?.Invoke();
+			if ( link.IsValid() ) link.TriggetEntered( this );
+		}
+		catch ( Exception e ) { Log.Error( e, $"Exception when calling 'LinkEnter' on {this}" ); }
+	}
 
 	protected override void OnFixedUpdate()
 	{
-		if ( agentInternal is null )
-			return;
-
-		if ( CurrentLinkTraversal is null && agentInternal.state == DtCrowdAgentState.DT_CROWDAGENT_STATE_OFFMESH )
-		{
-			var polyId = DtDetour.DecodePolyIdPoly( agentInternal.animation.polyRef );
-			var tileId = DtDetour.DecodePolyIdTile( agentInternal.animation.polyRef );
-
-			var status = Scene.NavMesh.navmeshInternal.GetTileAndPolyByRef( agentInternal.animation.polyRef, out var offmeshTile, out var offMeshPoly );
-			if ( status.Failed() )
-			{
-				// Fucked, let's get out of here
-				CompleteLinkTraversal();
-			}
-			else
-			{
-				NavMeshLink currentLink = null;
-				foreach ( var offmeshCon in offmeshTile.data.offMeshCons )
-				{
-					if ( offmeshCon.poly == offMeshPoly.index )
-					{
-						currentLink = (NavMeshLink)offmeshCon.userData;
-					}
-				}
-
-				CurrentLinkTraversal = new LinkTraversalData
-				{
-					LinkEnterPosition = NavMesh.FromNav( agentInternal.animation.startPos ),
-					LinkExitPosition = NavMesh.FromNav( agentInternal.animation.endPos ),
-					AgentInitialPosition = NavMesh.FromNav( agentInternal.animation.initPos ),
-					LinkComponent = currentLink
-				};
-
-				LinkEnter?.Invoke();
-
-				if ( currentLink.IsValid() )
-				{
-					currentLink.TriggetEntered( this );
-				}
-			}
-		}
-
-		if ( CurrentLinkTraversal is not null && agentInternal.state != DtCrowdAgentState.DT_CROWDAGENT_STATE_OFFMESH )
-		{
-			LinkExit?.Invoke();
-
-			if ( CurrentLinkTraversal.Value.LinkComponent.IsValid() )
-			{
-				CurrentLinkTraversal.Value.LinkComponent.TriggetExited( this );
-			}
-
-			CurrentLinkTraversal = null;
-		}
+		if ( agentInternal is null ) return;
+		// Game code edits the area and link type collections in place, and costs of areas and link types change without notice
+		if ( !Scene.NavMesh.FilterMatches( capturedFilter, this ) ) UpdateAgentParameters();
 	}
-
 
 	protected override void OnUpdate()
 	{
-		if ( agentInternal is null )
-			return;
-
-		var worldTransform = Transform.World;
-		bool requiresTransformUpdate = false;
-
-		if ( UpdatePosition && !(IsTraversingLink && AutoTraverseLinks) )
+		if ( agentInternal is null ) return;
+		// Something else moves us: writing the transform back would fight it
+		if ( !UpdatePosition && !UpdateRotation ) return;
+		var state = agentInternal.State;
+		var transform = WorldTransform;
+		if ( UpdatePosition )
 		{
-			if ( IsTraversingLink )
-			{
-				// Check if we are within the connection radius of start/end
-				// if not we are probably in the air so use the z pos of the link
-				var start = NavMesh.FromNav( agentInternal.animation.startPos );
-				var end = NavMesh.FromNav( agentInternal.animation.endPos );
-				var distanceToStart = (start - AgentPosition).LengthSquared;
-				var distanceToEnd = (end - AgentPosition).LengthSquared;
-				if ( distanceToStart > CurrentLinkTraversal.Value.LinkComponent.ConnectionRadius * CurrentLinkTraversal.Value.LinkComponent.ConnectionRadius ||
-					 distanceToEnd > CurrentLinkTraversal.Value.LinkComponent.ConnectionRadius * CurrentLinkTraversal.Value.LinkComponent.ConnectionRadius )
-				{
-					groundTraceZ = MathF.Max( groundTraceZ, AgentPosition.z );
-				}
-			}
-
-			var newPos = AgentPosition.WithZ( groundTraceZ );
-
-			worldTransform.Position = WorldPosition.LerpTo( newPos, Time.Delta * 20.0f );
-
-			// Only update if we moved sufficiently to save on transform updates
-			if ( !worldTransform.Position.AlmostEqual( WorldPosition ) ) requiresTransformUpdate = true;
+			Vector3 position = state.Position;
+			if ( state.Link < 0 || waitingFor is not null ) position.z = groundTraceZ;
+			transform.Position = WorldPosition.LerpTo( position, Math.Clamp( Time.Delta * 20, 0, 1 ) );
 		}
-
-		if ( UpdateRotation && agentInternal.corners.Length > 0 )
+		if ( UpdateRotation )
 		{
-			var pos = GetLookAhead( 30.0f );
-			var dir = pos - WorldPosition;
-			// we dont have corners while traversing a link so pick endpos of offmesh
-			if ( agentInternal.state == DtCrowdAgentState.DT_CROWDAGENT_STATE_OFFMESH )
-			{
-				dir = NavMesh.FromNav( agentInternal.animation.endPos ) - NavMesh.FromNav( agentInternal.animation.startPos );
-			}
-			dir.z = 0;
-
-			if ( dir.Length > 0.1f )
-			{
-				var rotationAim = Rotation.LookAt( dir.Normal );
-				worldTransform.Rotation = Rotation.Slerp( WorldRotation, rotationAim, Time.Delta * 3.0f );
-				requiresTransformUpdate = true;
-			}
+			Vector3 direction = ((Vector3)state.DesiredVelocity).WithZ( 0 );
+			if ( direction.LengthSquared > 0.01f ) transform.Rotation = Rotation.Slerp( WorldRotation, Rotation.LookAt( direction.Normal ), Math.Clamp( Time.Delta * 3, 0, 1 ) );
 		}
-
-		if ( requiresTransformUpdate )
-		{
-			Transform.World = worldTransform;
-		}
-	}
-
-	private void OnTransformChanged()
-	{
-		if ( Scene.IsEditor && !Game.IsPlaying && agentInternal is not null )
-			SetAgentPosition( Transform.TargetWorld.Position );
-	}
-
-	private void OnNavMeshInit()
-	{
-		if ( agentInternal != null )
-		{
-			Scene.NavMesh.crowd.RemoveAgent( agentInternal );
-			agentInternal = null;
-		}
-		DtCrowdAgentParams agentParams = CreateAgentParams();
-
-		agentInternal = Scene.NavMesh.crowd.AddAgent( NavMesh.ToNav( WorldPosition ), agentParams );
+		WorldTransform = transform;
 	}
 
 	/// <summary>
-	/// Get a point on the current path, distance away from here. This is a simplified path so 
-	/// only includes the first few corners.
+	/// The point this far ahead of the agent on its route.
 	/// </summary>
-	public Vector3 GetLookAhead( float distance )
+	public Vector3 GetLookAhead( float distance ) => agentInternal?.GetLookAhead( distance ) ?? WorldPosition;
+
+	#region BlowoutTeamSoft IBlowoutAiNavigationAgent
+
+	/// <summary>BlowoutTeamSoft: set the velocity directly.</summary>
+	public void Move( System.Numerics.Vector3 velocity ) => Velocity = velocity;
+
+	/// <summary>BlowoutTeamSoft: teleport the simulated agent.</summary>
+	public void Warp( System.Numerics.Vector3 position ) => SetAgentPosition( position );
+
+	/// <summary>BlowoutTeamSoft: not supported by the s&amp;box agent, rotation follows the desired velocity.</summary>
+	float IBlowoutAiNavigationAgent.AngularSpeed => throw new NotImplementedException();
+
+	/// <summary>BlowoutTeamSoft: maps to <see cref="MaxSpeed"/>.</summary>
+	float IBlowoutAiNavigationAgent.Speed { get => MaxSpeed; set => MaxSpeed = value; }
+
+	System.Numerics.Vector3 IBlowoutAiNavigationAgent.Velocity => Velocity;
+
+	System.Numerics.Vector3 IBlowoutAiNavigationAgent.WorldPosition => WorldPosition;
+
+	#endregion
+
+	protected override void DrawGizmos()
 	{
-		var pos = WorldPosition;
-
-		if ( agentInternal is null )
-			return pos;
-
-		var corners = agentInternal.corners;
-
-		for ( int i = 0; i < agentInternal.ncorners; i++ )
-		{
-			var next = NavMesh.FromNav( agentInternal.corners[i].pos );
-			var deltaToText = next - pos;
-			var distanceToNext = deltaToText.Length;
-
-			if ( distanceToNext > distance )
-			{
-				return Vector3.Lerp( pos, next, distance / distanceToNext );
-			}
-
-			distance -= distanceToNext;
-			pos = next;
-		}
-
-
-		return pos;
+		if ( !Gizmo.IsSelected ) return;
+		Gizmo.Transform = new Transform( AgentPosition, WorldRotation );
+		Gizmo.Draw.Color = Color.Orange.WithAlpha( 0.8f );
+		Gizmo.Draw.SolidCylinder( 0, Vector3.Up * Height, Radius );
+		Gizmo.Draw.Color = Color.Orange;
+		Gizmo.Draw.LineCylinder( 0, Vector3.Up * Height, Radius, Radius, 16 );
 	}
 }

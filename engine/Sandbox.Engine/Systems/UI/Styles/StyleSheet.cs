@@ -2,9 +2,49 @@
 
 namespace Sandbox.UI;
 
+/// <summary>
+/// A stylesheet loaded from mounted files or parsed from text, for use with <see cref="Panel.StyleSheet"/>.
+/// </summary>
+[Expose]
 public class StyleSheet
 {
-	public static List<StyleSheet> Loaded { get; internal set; } = new List<StyleSheet>();
+	public static List<StyleSheet> Loaded
+	{
+		get
+		{
+			lock ( AllLoaded )
+				return AllLoaded.Where( x => ReferenceEquals( x?.Context, GlobalContext.Game ) ).ToList();
+		}
+	}
+
+	/// <summary>
+	/// Every loaded sheet, in all contexts. Panels are built off the main thread too (tests run in parallel, UI built
+	/// in tasks), so every access locks the list: an unlocked concurrent Add can leave a null slot, after which every
+	/// lookup throws.
+	/// </summary>
+	internal static readonly List<StyleSheet> AllLoaded = new();
+
+	static StyleSheet FindLoaded( string fileName, GlobalContext context )
+	{
+		lock ( AllLoaded )
+			return AllLoaded.FirstOrDefault( x => x != null && x.FileName == fileName && ReferenceEquals( x.Context, context ) );
+	}
+
+	/// <summary>
+	/// Adds a freshly parsed sheet unless another thread loaded the same one meanwhile; returns the one to use.
+	/// </summary>
+	static StyleSheet AddLoaded( StyleSheet sheet )
+	{
+		lock ( AllLoaded )
+		{
+			var existing = AllLoaded.FirstOrDefault( x => x != null && x.FileName == sheet.FileName && ReferenceEquals( x.Context, sheet.Context ) );
+			if ( existing != null )
+				return existing;
+
+			AllLoaded.Add( sheet );
+			return sheet;
+		}
+	}
 
 	/// <summary>
 	/// Between sessions we clear the stylesheets, so one gamemode can't accidentally
@@ -15,15 +55,20 @@ public class StyleSheet
 		// Only reset sheets belonging to the current context, so we don't stomp another context (eg the menu)
 		var context = GlobalContext.Current;
 
-		for ( int i = Loaded.Count - 1; i >= 0; i-- )
+		lock ( AllLoaded )
 		{
-			var sheet = Loaded[i];
-			if ( sheet == null || !ReferenceEquals( sheet.Context, context ) )
-				continue;
+			for ( int i = AllLoaded.Count - 1; i >= 0; i-- )
+			{
+				var sheet = AllLoaded[i];
+				if ( sheet == null || !ReferenceEquals( sheet.Context, context ) )
+					continue;
 
-			sheet.Release();
-			Loaded.RemoveAt( i );
+				sheet.Release();
+				AllLoaded.RemoveAt( i );
+			}
 		}
+
+		Panel.ForgetPackageInlineStyleSheets();
 	}
 
 	public List<StyleBlock> Nodes { get; set; } = new List<StyleBlock>();
@@ -57,7 +102,7 @@ public class StyleSheet
 		filename = BaseFileSystem.NormalizeFilename( filename );
 		var context = GlobalContext.Current;
 
-		var alreadyLoaded = Loaded.FirstOrDefault( x => x.FileName == filename && ReferenceEquals( x.Context, context ) );
+		var alreadyLoaded = FindLoaded( filename, context );
 		if ( alreadyLoaded != null )
 			return alreadyLoaded;
 
@@ -69,15 +114,73 @@ public class StyleSheet
 		sheet.FileName = filename;
 		sheet.AddWatcher( filename );
 
-		Loaded.Add( sheet );
+		var loaded = AddLoaded( sheet );
+		if ( loaded != sheet )
+			sheet.Release();
 
-		return sheet;
+		return loaded;
 	}
 
 	internal void AddFilename( string filename )
 	{
 		IncludedFiles.Add( filename );
 		Watcher?.AddFile( filename );
+	}
+
+	/// <summary>
+	/// Applies an inline stylesheet to the Panel. The name identifies the sheet, so it
+	/// should be unique - the styles are parsed once and shared between all instances.
+	/// </summary>
+	[AttributeUsage( AttributeTargets.Class, AllowMultiple = false, Inherited = false )]
+	public sealed class InlineAttribute : System.Attribute
+	{
+		/// <summary>
+		/// A unique name identifying this stylesheet.
+		/// </summary>
+		public string Name;
+
+		/// <summary>
+		/// The stylesheet content.
+		/// </summary>
+		public string Styles;
+
+		public InlineAttribute( string name, string styles )
+		{
+			Name = name;
+			Styles = styles;
+		}
+	}
+
+	string InlineSource;
+
+	/// <summary>
+	/// Get a stylesheet parsed from an inline string. The parsed sheet is cached under
+	/// <paramref name="key"/> and shared - it only reparses if the content changes (hotload).
+	/// </summary>
+	public static StyleSheet FromInline( string content, string key )
+	{
+		var context = GlobalContext.Current;
+
+		var alreadyLoaded = FindLoaded( key, context );
+		if ( alreadyLoaded != null )
+		{
+			if ( !ReferenceEquals( alreadyLoaded.InlineSource, content ) && alreadyLoaded.InlineSource != content )
+			{
+				alreadyLoaded.InlineSource = content;
+				alreadyLoaded.UpdateFromString( content, key );
+				context.UISystem?.DirtyAllStyles();
+			}
+
+			return alreadyLoaded;
+		}
+
+		var sheet = new StyleSheet();
+		sheet.Context = context;
+		sheet.InlineSource = content;
+		sheet.UpdateFromString( content, key );
+		sheet.FileName = key;
+
+		return AddLoaded( sheet );
 	}
 
 	public static StyleSheet FromString( string styles, string filename = "none", IEnumerable<(string key, string value)> variables = null )

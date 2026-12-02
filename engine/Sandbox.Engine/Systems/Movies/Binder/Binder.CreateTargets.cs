@@ -1,5 +1,6 @@
 ﻿using Sandbox.Engine.Extensions;
 using Sandbox.Internal;
+using Sandbox.Engine;
 
 namespace Sandbox.MovieMaker;
 
@@ -10,7 +11,10 @@ partial class TrackBinder
 	/// <summary>
 	/// Creates any missing <see cref="GameObject"/>s or <see cref="Component"/>s for the given <paramref name="clip"/> to target.
 	/// </summary>
-	public IEnumerable<ITrackReference> CreateTargets( IMovieClip clip, GameObject? rootParent = null ) => CreateTargets( clip.Tracks.OfType<IReferenceTrack>(), rootParent );
+	public IEnumerable<ITrackReference> CreateTargets( IMovieClip clip, GameObject? rootParent = null )
+	{
+		return CreateTargets( clip.Tracks.OfType<IReferenceTrack>(), rootParent );
+	}
 
 	/// <summary>
 	/// Creates any missing <see cref="GameObject"/>s or <see cref="Component"/>s for the given
@@ -25,6 +29,7 @@ partial class TrackBinder
 		var allTracks = tracks
 			.OrderBy( x => x.GetDepth() )
 			.ThenBy( x => x.Id )
+			.WithoutMapObjects()
 			.ToArray();
 
 		var children = allTracks
@@ -66,10 +71,14 @@ partial class TrackBinder
 		{
 			if ( goTrack.Metadata?.PrefabSource is { } prefabSource && GameObject.GetPrefab( prefabSource ) is { } prefab )
 			{
-				var go = prefab.Clone( Transform.Zero, parentGo, name: goTrack.Name );
+				// Start disabled so we can remove unbound children before any scripts run
+
+				var go = prefab.Clone( Transform.Zero, parentGo, name: goTrack.Name, startEnabled: false );
 
 				BindCreatedTarget( target, go, createdTargets );
 				RemoveUnboundTargets( go, goTrack, children, createdTargets );
+
+				go.Enabled = true;
 			}
 			else
 			{
@@ -85,7 +94,7 @@ partial class TrackBinder
 		}
 		else if ( target.Parent is not null && parentGo is not null )
 		{
-			var typeDesc = GlobalGameNamespace.TypeLibrary.GetType( target.TargetType );
+			var typeDesc = GlobalContext.Current.TypeLibrary.GetType( target.TargetType );
 			if ( typeDesc is null ) return;
 
 			var cmp = parentGo.Components.Create( typeDesc );
@@ -150,4 +159,63 @@ partial class TrackBinder
 		reference.Bind( inst );
 		createdTargets.Add( reference );
 	}
+}
+
+file static class ReferenceTrackExtensions
+{
+	extension( IEnumerable<IReferenceTrack> refTracks )
+	{
+		/// <summary>
+		/// Skip tracks for objects that a <see cref="MapInstance"/> will create when it loads, along with
+		/// everything inside them. Objects created at runtime and parented to the map instance's object
+		/// are still included.
+		/// </summary>
+		/// <remarks>
+		/// Only map instances whose track has <see cref="TrackFlags.MapObject"/> were recorded with it on the objects
+		/// they created. For the others, like movies recorded before it existed, or legacy maps whose entities don't
+		/// get it, we can't tell which objects the map creates, so skip everything inside them.
+		/// </remarks>
+		public IEnumerable<IReferenceTrack> WithoutMapObjects()
+		{
+			// Note: We're assuming we've ordered by depth, and we're assuming all
+			// ancestors of tracks are included in the enumerable
+
+			var refTrackArray = refTracks.ToArray();
+
+			var untaggedMapObjects = refTrackArray
+				.OfType<IReferenceTrack<MapInstance>>()
+				.Where( x => !x.HasFlag( TrackFlags.MapObject ) )
+				.Select( x => x.Parent )
+				.OfType<IReferenceTrack>()
+				.ToHashSet();
+
+			var skipped = new HashSet<IReferenceTrack>();
+
+			foreach ( var track in refTrackArray )
+			{
+				if ( IsMapCreated( track, untaggedMapObjects, skipped ) )
+				{
+					skipped.Add( track );
+					continue;
+				}
+
+				yield return track;
+			}
+		}
+	}
+
+	private static bool IsMapCreated( IReferenceTrack track, HashSet<IReferenceTrack> untaggedMapObjects, HashSet<IReferenceTrack> skipped )
+	{
+		if ( track.Parent is { } parent && skipped.Contains( parent ) ) return true;
+
+		// On a map instance, the flag means the objects it loaded have the flag, not that the map created it
+
+		if ( track is IReferenceTrack<MapInstance> ) return false;
+		if ( track is IReferenceTrack<GameObject> && track.HasFlag( TrackFlags.MapObject ) ) return true;
+
+		return track.Parent is { } untagged && untaggedMapObjects.Contains( untagged );
+	}
+
+	private static bool HasFlag( this IReferenceTrack track, TrackFlags flag ) =>
+		((track.Metadata?.Flags ?? TrackFlags.None) & flag) != 0;
 }

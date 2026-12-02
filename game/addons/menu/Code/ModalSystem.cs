@@ -1,39 +1,62 @@
 using MenuProject.Modals;
-using MenuProject.Modals.PauseMenuModal;
+using MenuProject.Platform;
 using Sandbox;
 using Sandbox.Modals;
 
+/// <summary>
+/// What games and the menu open over themselves. Pages - a map, a server list, a player - come up out of the dock as
+/// pages of the shelf (<see cref="PlatformRoot.ShowModal"/>). Questions and forms - a report, a password -
+/// pop up over everything on the overlay, the loading screen too.
+/// </summary>
 public class ModalSystem : IModalSystem
 {
 	public static ModalSystem Instance;
 
 	List<BaseModal> OpenModals = new();
 
-	PauseModal _pauseModal;
-
 	public ModalSystem()
 	{
 		Instance = this;
 	}
+
+	static PlatformRoot Root => PlatformRoot.Instance;
 
 	public bool HasModalsOpen()
 	{
 		if ( IsPauseMenuOpen )
 			return true;
 
+		if ( Root?.WantsMouse ?? false )
+			return true;
+
 		return OpenModals.Any( x => x.WantsMouseInput() );
 	}
 
-	public void CloseAll( bool immediate = false )
+	/// <summary>
+	/// A modal's up over everything on the overlay - not an anchored popup
+	/// </summary>
+	internal bool HasOverlayModalsOpen => OpenModals.Any( x => x.IsValid() && x.WantsMouseInput() && !x.HasClass( "anchored" ) );
+
+	public void CloseAll( bool immediate = false ) => CloseAll( immediate, keepNotice: false );
+
+	/// <summary>
+	/// Close every modal. With <paramref name="keepNotice"/>, a <see cref="Notice"/> the player hasn't read yet stays
+	/// up. Use this when the menu moves on by itself rather than because the player did something.
+	/// </summary>
+	public void CloseAll( bool immediate, bool keepNotice )
 	{
+		var kept = keepNotice && _notice.IsValid() ? _notice : null;
+
 		foreach ( var modal in OpenModals )
 		{
+			if ( modal == kept ) continue;
 			modal.Delete( immediate );
 		}
 
 		OpenModals.Clear();
+		if ( kept is not null ) OpenModals.Add( kept );
 
-		_pauseModal?.SetClass( "hidden", true );
+		Root?.CloseModal( Root.ShelfModal );
 	}
 
 	/// <summary>
@@ -49,7 +72,25 @@ public class ModalSystem : IModalSystem
 		{
 			basemodal.OnClosed += ( s ) => OnModalClosing( basemodal, s );
 			OpenModals.Add( basemodal );
+
+			if ( !basemodal.HasClass( "anchored" ) ) Root?.PauseForModal();
 		}
+	}
+
+	/// <summary>
+	/// Up out of the dock as a page of the shelf - gone back from once it's closed. Opened from a modal or a game's page
+	/// already on it, it's over that instead, so what it was opened from is still there to come back to.
+	/// </summary>
+	void Shelve( BaseModal modal )
+	{
+		if ( Root is not { } root || root.ShelfModal is not null || PlatformShelf.IsDetail( root.Shelf ) )
+		{
+			Push( modal );
+			return;
+		}
+
+		modal.OnClosed += _ => root.CloseModal( modal );
+		root.ShowModal( modal );
 	}
 
 	void OnModalClosing( BaseModal modal, bool success )
@@ -74,83 +115,106 @@ public class ModalSystem : IModalSystem
 		return false;
 	}
 
+	/// <summary>
+	/// Put the friends list away if it's up - true if it was
+	/// </summary>
+	public bool CloseFriendsList() => CloseExisting<FriendsListModal>();
+
+	/// <summary>
+	/// Is a modal of the given type currently open - over everything, or on the shelf?
+	/// </summary>
+	public bool IsOpen<T>() where T : BaseModal
+	{
+		return OpenModals.Any( x => x.IsValid() && x is T ) || Root?.ShelfModal is T;
+	}
+
 	public void Game( string packageIdent )
 	{
 		if ( string.IsNullOrEmpty( packageIdent ) ) return;
 
-		CloseExisting<GameModal>();
-		Push( new GameModal { PackageIdent = packageIdent } );
+		Root?.ShowGame( packageIdent );
 	}
 
-	public void Map( string packageIdent )
+	/// <summary>
+	/// Opens the map's Workshop or local project details.
+	/// </summary>
+	public void Map( string map ) => Root?.ShowMap( map );
+
+	/// <summary>
+	/// A package's page, up out of the dock - on <paramref name="page"/> of it
+	/// ("changes", "achievements") if given
+	/// </summary>
+	public void Package( string packageIdent, string page = "" )
 	{
 		if ( string.IsNullOrEmpty( packageIdent ) ) return;
 
-		CloseExisting<MapModal>();
-		Push( new MapModal { PackageIdent = packageIdent } );
+		Root?.ShowGame( packageIdent, null, string.IsNullOrEmpty( page ) ? null : page );
 	}
 
-	public void Package( string packageIdent, string page = "" )
-	{
-		// Toggle closed if it's already open
-		if ( CloseExisting<PackageModal>() ) return;
-
-		Push( new PackageModal { Page = page, PackageIdent = packageIdent } );
-	}
-
+	/// <summary>
+	/// Opens the shared picker with the requested package types and filters.
+	/// </summary>
 	public void PackageSelect( string query, Action<Package> onPackageSelected, Action<string> onFilterChanged )
 	{
-		Push( new PackageSelectionModal
+		Shelve( new PackagePicker
 		{
-			PackageQuery = query,
-			OnPackageSelected = onPackageSelected,
-			OnFilterChanged = onFilterChanged
+			Query = query,
+			OnPicked = onPackageSelected,
+			OnQueryChanged = onFilterChanged
 		} );
 	}
 
 	public void MapSelect( Action<string> onSelected, string selected )
 	{
-		var modal = new MapSelectorModal();
-		modal.OnSelected = onSelected;
-		modal.SetSelected( selected );
-
-		Push( modal );
+		Shelve( SetupModal.Map( selected, onSelected ) );
 	}
 
-	public void Organization( Package.Organization org )
-	{
-		CloseExisting<OrganizationModal>();
-		Push( new OrganizationModal { Org = org } );
-	}
-
+	/// <summary>
+	/// Retained for callers that opened the former review form.
+	/// </summary>
+	[Obsolete( "Written package reviews are no longer supported." )]
 	public void Review( Package package )
 	{
-		Push( new ReviewModal { Package = package } );
 	}
 
+	/// <summary>
+	/// The friends list - only ever one. Asked for again off what brought it up, it's put away instead.
+	/// </summary>
 	public void FriendsList( in FriendsListModalOptions config )
 	{
+		OpenModals.RemoveAll( x => !x.IsValid() );
+
+		if ( OpenModals.OfType<FriendsListModal>().FirstOrDefault() is { } open )
+		{
+			var again = open.AnchorPanel is not null && open.AnchorPanel == config.Anchor?.Panel;
+			CloseExisting<FriendsListModal>();
+			if ( again ) return;
+		}
+
 		Push( new FriendsListModal( config ) );
 	}
 
 	public void ServerList( in ServerListConfig config )
 	{
-		Push( new ServerListModal( config ) );
+		Shelve( new ServerListModal( config ) );
 	}
 
 	public void Server( Sandbox.Network.LobbyInformation lobby )
 	{
-		Push( new ServerModal { Server = lobby } );
+		Shelve( new ServerModal { Server = lobby } );
 	}
 
 	public void PlayerList()
 	{
-		Push( new PlayerListModal() );
+		Shelve( new PlayersModal() );
 	}
 
+	/// <summary>
+	/// Settings up on a category, or put away if it's up and none's asked for
+	/// </summary>
 	public void Settings( string page = "" )
 	{
-		Push( new SettingsModal( page ) );
+		Root?.ToggleSettings( MenuProject.Settings.SettingsCatalog.ResolveCategory( page ) );
 	}
 
 	public void ServiceConnector()
@@ -158,11 +222,28 @@ public class ModalSystem : IModalSystem
 		Push( new ServicesModal() );
 	}
 
+	/// <summary>
+	/// Set up a new game of a package, on the shelf - finished, it's handed to the options' callback rather than started.
+	/// </summary>
 	public void CreateGame( in CreateGameOptions options )
 	{
-		Push( new CreateGameModal( options ) );
+		if ( options.Package is null ) return;
+		Shelve( SetupModal.Game( options.Package, options.InitialSettings, done: options.OnComplete ) );
 	}
 
+	/// <summary>
+	/// Set up a new game of <paramref name="package"/> to start it, on the shelf - on <paramref name="map"/>, if one's
+	/// been picked
+	/// </summary>
+	internal void SetUpGame( Package package, string map = null )
+	{
+		if ( package is null ) return;
+		Shelve( SetupModal.Game( package, map: map ) );
+	}
+
+	/// <summary>
+	/// Escape - the top modal steps back or goes, otherwise the platform takes it (what's up on it, or pausing)
+	/// </summary>
 	public void PauseMenu()
 	{
 		OpenModals.RemoveAll( x => !x.IsValid() );
@@ -170,31 +251,24 @@ public class ModalSystem : IModalSystem
 		if ( OpenModals.Any() )
 		{
 			var top = OpenModals.Last();
+			if ( top.Back() ) return;
+
 			top.Delete();
 			OpenModals.Remove( top );
 			return;
 		}
 
-		_pauseModal = MenuOverlay.Instance.Children.OfType<PauseModal>().FirstOrDefault();
-
-		if ( _pauseModal != null )
-		{
-			_pauseModal.ToggleClass( "hidden" );
-			return;
-		}
-
-		_pauseModal = new PauseModal();
-		MenuOverlay.Instance.AddChild( _pauseModal );
+		Root?.Escape();
 	}
 
 	public void Player( SteamId steamid, string page = "" )
 	{
-		Push( new PlayerModal { Page = page, SteamId = steamid } );
+		Shelve( new PlayerModal { Page = page, SteamId = steamid } );
 	}
 
 	public void News( Sandbox.Services.News news )
 	{
-		Push( new PackageNewsModal { News = news } );
+		Shelve( new PackageNewsModal { News = news } );
 	}
 
 	public void WorkshopPublish( in WorkshopPublishOptions options )
@@ -202,14 +276,121 @@ public class ModalSystem : IModalSystem
 		Push( new WorkshopPublishModal { Options = options } );
 	}
 
+	/// <summary>
+	/// The notice that's up, if there is one.
+	/// </summary>
+	QuestionModal _notice;
+
+	/// <summary>
+	/// Something to be told - disconnected by the host, a party that's gone - as a question with the one
+	/// answer, in the menu's blue. One at a time: a new one takes the place of the last rather than
+	/// piling up over it for each to be clicked away.
+	/// </summary>
 	public void Notice( string title, string message, string icon )
 	{
-		Push( new NoticeModal
+		if ( _notice.IsValid() )
+			_notice.CloseModal( false );
+
+		_notice = new QuestionModal
 		{
 			Title = title,
 			Message = message,
-			Icon = icon
-		} );
+			ConfirmText = "#menu.common.ok",
+			CancelText = null
+		};
+
+		Push( _notice );
+	}
+
+	/// <summary>
+	/// A long text to read, such as a license - a notice that's wider, its text scrolling in a fixed width face.
+	/// </summary>
+	public void TextNotice( string title, string text )
+	{
+		var modal = new QuestionModal
+		{
+			Title = title,
+			Message = text,
+			ConfirmText = "#menu.common.ok",
+			CancelText = null
+		};
+
+		modal.AddClass( "text" );
+
+		Push( modal );
+	}
+
+	/// <summary>
+	/// A server we're joining wants its password (sv_password). Null if they'd rather not join.
+	/// </summary>
+	public Task<string> ServerPassword( string serverName )
+	{
+		var answer = new TaskCompletionSource<string>();
+
+		var modal = new QuestionModal
+		{
+			Title = string.IsNullOrWhiteSpace( serverName ) ? "#menu.games.password" : serverName,
+			Message = "#menu.games.password_needed",
+			ConfirmText = "#menu.common.join",
+			ConfirmIcon = "key",
+			Entry = ""
+		};
+
+		// Before it's deleted - and gone without an answer if everything's closed
+		modal.OnClosed += confirmed => answer.TrySetResult( confirmed ? modal.Entry : null );
+		modal.OnGone = () => answer.TrySetResult( null );
+
+		Push( modal );
+		return answer.Task;
+	}
+
+	/// <summary>
+	/// The open link question that's up, if there is one.
+	/// </summary>
+	QuestionModal _openUrl;
+
+	/// <summary>
+	/// A game wants to open a web page (Game.Overlay.OpenUrl) - ask first, showing the link as it'll open.
+	/// While one's up, more are ignored, so a game can't swap the link out from under the click.
+	/// </summary>
+	public void OpenUrl( string url )
+	{
+		if ( string.IsNullOrEmpty( url ) || _openUrl.IsValid() )
+			return;
+
+		_openUrl = new QuestionModal
+		{
+			Title = "#menu.overlay.open_url",
+			Message = url,
+			ConfirmText = "#menu.overlay.open_url_confirm",
+			ConfirmIcon = "open_in_new",
+			OnConfirm = () => MenuUtility.OpenUrl( url )
+		};
+
+		_openUrl.AddClass( "open-url" );
+
+		Push( _openUrl );
+	}
+
+	/// <summary>
+	/// <c>menu_mock_notice</c> - a notice like the host's when it drops you, to look at without being dropped.
+	/// With "error" for the two paragraph kind a failed load gives.
+	/// </summary>
+	[MenuConCmd( "menu_mock_notice", Help = "Show a made up notice - 'error' for a load error's" )]
+	public static void MockNotice( string kind = "" )
+	{
+		if ( kind == "error" )
+		{
+			Instance?.Notice( "Loading Error", "An error occurred when loading this game.\n\nCouldn't find scene 'maps/flatgrass.scene'.", "error" );
+			return;
+		}
+
+		Instance?.Notice( "Disconnected", "The host closed the server.", "wifi_off" );
+	}
+
+	public void BenchmarkResults( Guid batchId, IReadOnlyList<BenchmarkTestSummary> summaries )
+	{
+		Shelve( new BenchmarkResultModal( batchId, summaries ) );
 	}
 
 	public void Report( string packageIdent )
@@ -223,5 +404,5 @@ public class ModalSystem : IModalSystem
 	}
 
 	public bool IsModalOpen => HasModalsOpen();
-	public bool IsPauseMenuOpen => _pauseModal.IsValid() && _pauseModal.IsPauseMenuOpen();
+	public bool IsPauseMenuOpen => Root?.Paused ?? false;
 }

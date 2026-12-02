@@ -1,5 +1,7 @@
 ﻿using BlowoutTeamSoft.Configuration.Serializer.Interfaces;
 using Facepunch.ActionGraphs;
+using Sandbox.Diagnostics;
+using Sandbox.Engine;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -47,7 +49,7 @@ public abstract partial class Component : BytePack.ISerializer
 		if ( !isNetworked && Flags.Contains( ComponentFlags.NotSaved ) )
 			return null;
 
-		var t = Game.TypeLibrary.GetType( GetType() );
+		var t = GlobalContext.Current.TypeLibrary.GetType( GetType() );
 		if ( t is null )
 		{
 			Log.Warning( $"TypeLibrary could not find {GetType()}" );
@@ -146,7 +148,7 @@ public abstract partial class Component : BytePack.ISerializer
 
 		if ( node.TryGetPropertyValue( JsonKeys.Snapshot, out var snapshotNode ) && this is INetworkSnapshot sw )
 		{
-			var data = snapshotNode.Deserialize<byte[]>();
+			var data = snapshotNode.ReadAs<byte[]>();
 			var reader = ByteStream.CreateReader( data );
 			sw.ReadSnapshot( ref reader );
 			reader.Dispose();
@@ -177,6 +179,7 @@ public abstract partial class Component : BytePack.ISerializer
 		if ( jsonData is null )
 			return;
 
+		using var cpu = Profiler.ScopesActive ? ProfileCallbackScopes.ForType( GetType(), nameof( PostDeserialize ) ).Start() : default;
 		using var sceneScope = Scene.Push();
 
 		// Inject the host object into embedded Action Graphs
@@ -191,7 +194,7 @@ public abstract partial class Component : BytePack.ISerializer
 				//
 				// Except, during a network refresh with SkipNulls, a missing key means the sender had null for
 				// that property, so we explicitly clear it.
-				if ( !jsonData.ContainsKey( field.Name ) )
+				if ( !jsonData.TryGetPropertyValue( field.Name, out var v ) )
 				{
 					if ( _clearAbsentFields )
 					{
@@ -200,8 +203,7 @@ public abstract partial class Component : BytePack.ISerializer
 					continue;
 				}
 
-				// This also includes fields that are null
-				var v = jsonData[field.Name];
+				// This also includes fields that are null.
 
 				try
 				{
@@ -220,6 +222,29 @@ public abstract partial class Component : BytePack.ISerializer
 		}
 
 		CheckRequireComponent();
+	}
+
+	/// <summary>
+	/// Rewrites members marked with <see cref="SyncFlags.FromHost"/> in a component JSON payload
+	/// to this component's current values, so incoming refresh data cannot overwrite host-authoritative state.
+	/// </summary>
+	internal void PreserveFromHostSyncMembers( JsonObject componentJson )
+	{
+		foreach ( var propertyAndAttribute in ReflectionQueryCache.SyncProperties( GetType() ) )
+		{
+			if ( !propertyAndAttribute.Attribute.Flags.HasFlag( SyncFlags.FromHost ) )
+				continue;
+
+			try
+			{
+				var currentValue = propertyAndAttribute.Property.GetValue( this );
+				componentJson[propertyAndAttribute.Property.Name] = Json.ToNode( currentValue, propertyAndAttribute.Property.PropertyType );
+			}
+			catch
+			{
+				componentJson.Remove( propertyAndAttribute.Property.Name );
+			}
+		}
 	}
 
 	/// <summary>
@@ -258,7 +283,7 @@ public abstract partial class Component : BytePack.ISerializer
 			{
 				// By getting the property from the declaring class, we can allow setting
 				// properties with a private setter.
-				var declaringType = Game.TypeLibrary.GetType( prop.MemberInfo.DeclaringType );
+				var declaringType = GlobalContext.Current.TypeLibrary.GetType( prop.MemberInfo.DeclaringType );
 				prop = declaringType.GetProperty( member.Name ) ?? prop;
 			}
 
@@ -277,6 +302,12 @@ public abstract partial class Component : BytePack.ISerializer
 					prop.SetValue( this, value );
 				}
 			}
+			else if ( prop.Name == nameof( ModelRenderer.BodyGroups )
+				&& prop.MemberInfo.DeclaringType == typeof( ModelRenderer )
+				&& ModelRenderer.IsRoundedBodyGroupMask( node ) )
+			{
+				prop.SetValue( this, ulong.MaxValue );
+			}
 			else
 			{
 				prop.SetValue( this, Json.FromNode( node, prop.PropertyType ) );
@@ -292,7 +323,7 @@ public abstract partial class Component : BytePack.ISerializer
 			{
 				// By getting the field from the declaring class, we can allow setting
 				// private fields.
-				var declaringType = Game.TypeLibrary.GetType( field.MemberInfo.DeclaringType );
+				var declaringType = GlobalContext.Current.TypeLibrary.GetType( field.MemberInfo.DeclaringType );
 				field = declaringType.GetField( member.Name ) ?? field;
 			}
 

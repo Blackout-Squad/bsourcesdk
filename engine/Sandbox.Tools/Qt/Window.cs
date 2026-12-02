@@ -263,8 +263,15 @@ namespace Editor
 			_mainWindow.removeToolBar( bar._toolbar );
 		}
 
-		public string SaveState( int version = 0 ) => _mainWindow.saveState( version );
-		public void RestoreState( string state ) => _mainWindow.restoreState( state );
+		/// <summary>
+		/// Save the window's dock and toolbar layout as a Base64 string.
+		/// </summary>
+		public string SaveState( int version = 0 ) => Convert.ToBase64String( _mainWindow.saveState( version ) ?? [] );
+
+		/// <summary>
+		/// Restore a layout previously captured by <see cref="SaveState"/>.
+		/// </summary>
+		public void RestoreState( string state ) => _mainWindow.restoreState( DecodeLayoutState( state ) );
 
 		protected override void OnBlur( FocusChangeReason reason )
 		{
@@ -276,16 +283,6 @@ namespace Editor
 		/// <summary>
 		/// Position the window at the centre of the screen, or main editor window if one is present.
 		/// </summary>
-		public void Center()
-		{
-			if ( EditorWindow != null && EditorWindow != this )
-			{
-				Position = EditorWindow.ScreenRect.Contain( Size ).Position;
-			}
-			else
-			{
-				Position = ScreenGeometry.Contain( Size ).Position;
-			}
-		}
+		public void Center() => CenterWindow();
 	}
 }

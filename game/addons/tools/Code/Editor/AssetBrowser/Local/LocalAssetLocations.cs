@@ -65,7 +65,9 @@ public class LocalAssetLocations : AssetLocations
 		if ( Project.Current.Config.Type == "addon" && !string.IsNullOrWhiteSpace( parentPackage ) && Package.TryGetCached( parentPackage, out Package package ) )
 		{
 			AddItem( new TreeNode.Spacer( 10 ) );
-			var loc = new PackageLocation( package );
+			AssetBrowser.Location loc = package.GetLocalProject() is { } project
+				? new DiskLocation( project.GetRootPath() )
+				: new PackageLocation( package );
 			var ProjectNode = new ProjectNode( loc );
 
 			AddItem( ProjectNode );
@@ -89,6 +91,12 @@ public class LocalAssetLocations : AssetLocations
 
 		{
 			var d = new DirectoryInfo( FileSystem.Root.GetFullPath( "/addons/citizen/assets/" ) );
+			var loc = new DiskLocation( d );
+			BaseContentNode.AddItem( new FolderNode( loc ) );
+		}
+
+		{
+			var d = new DirectoryInfo( FileSystem.Root.GetFullPath( "/addons/content/assets/" ) );
 			var loc = new DiskLocation( d );
 			BaseContentNode.AddItem( new FolderNode( loc ) );
 		}
@@ -177,12 +185,7 @@ public class LocalAssetLocations : AssetLocations
 
 		foreach ( var pin in Pins )
 		{
-			var di = new DirectoryInfo( pin );
-
-			if ( !di.Exists )
-				continue;
-
-			var item = new PinnedFolderNode( new DiskLocation( di ) );
+			var item = new PinnedFolderNode( new DiskLocation( pin ) );
 			item.OnContextMenuOpen = () =>
 			{
 				var m = new ContextMenu();

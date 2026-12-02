@@ -4,7 +4,6 @@ using Microsoft.CodeAnalysis.Text;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 
@@ -48,13 +47,37 @@ public class Processor
 	public CSharpCompilation Compilation { get; set; }
 	public CSharpCompilation LastSuccessfulCompilation { get; set; }
 	public List<SyntaxTree> SyntaxTrees { get; set; }
-	public ImmutableArray<SyntaxTree> BeforeILHotloadProcessingTrees { get; set; }
 	public Exception Exception { get; internal set; }
 	public SourceProductionContext? Context { get; set; }
 	public bool EnableCorelibPolyfills { get; set; }
 
+	/// <summary>
+	/// Keeps wrapped property callbacks between calls. Script bindings can change while an instance is alive.
+	/// </summary>
+	public bool CachePropertyDelegates { get; set; } = true;
+
 	public List<Diagnostic> Diagnostics = new List<Diagnostic>();
+
+	/// <summary>
+	/// Set when the caller throws <see cref="Diagnostics"/> away, so work that could only produce
+	/// a diagnostic is skipped. The generated code is the same either way.
+	/// </summary>
+	public bool IgnoreDiagnostics { get; set; }
+
 	public bool ILHotloadSupported { get; set; }
+
+	/// <summary>
+	/// If false, never mark this compile as supporting <c>ILHotload</c>, even if only method bodies
+	/// changed since <see cref="LastSuccessfulCompilation"/>. That's still used to find added fields.
+	/// </summary>
+	public bool AllowILHotload { get; set; } = true;
+
+	/// <summary>
+	/// Trees that <see cref="HotloadProcessor"/> generated code into for this compile only, mapped to how they were
+	/// before. That's attributes marking changed method bodies for a fast hotload, and methods initializing added
+	/// fields. The compiler should keep the original trees for the next compile, so they're compared without them.
+	/// </summary>
+	public Dictionary<SyntaxTree, SyntaxTree> HotloadOriginalTrees { get; } = new();
 
 	/// <summary>
 	/// A function that will take a package name and return the path to the asset
@@ -79,12 +102,10 @@ public class Processor
 	/// </summary>
 	public void Run( CSharpCompilation compilation,
 		List<SyntaxTree> syntaxTrees = null,
-		CSharpCompilation lastSuccessfulCompilation = null,
-		ImmutableArray<SyntaxTree> lastBeforeIlHotloadProcessingTrees = default )
+		CSharpCompilation lastSuccessfulCompilation = null )
 	{
 		Compilation = compilation;
 		LastSuccessfulCompilation = lastSuccessfulCompilation;
-		BeforeILHotloadProcessingTrees = lastBeforeIlHotloadProcessingTrees;
 
 		syntaxTrees ??= compilation.SyntaxTrees.ToList();
 		SyntaxTrees = syntaxTrees;
@@ -170,14 +191,10 @@ public class Processor
 				}
 			}
 
-			var beforeIlHotloadTrees = Compilation.SyntaxTrees;
-
 			if ( Context == null )
 			{
-				ILHotloadProcessor.Process( this );
+				HotloadProcessor.Process( this );
 			}
-
-			BeforeILHotloadProcessingTrees = beforeIlHotloadTrees;
 		}
 		catch ( System.Exception e )
 		{

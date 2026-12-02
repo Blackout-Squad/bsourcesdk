@@ -20,11 +20,6 @@ public sealed partial class ClutterComponent
 	private ClutterLayer _volumeLayer;
 
 	/// <summary>
-	/// Static physics bodies for volume model instances with physics data.
-	/// </summary>
-	private readonly List<PhysicsBody> _volumePhysicsBodies = [];
-
-	/// <summary>
 	/// Tracks pending tile count for progressive volume generation.
 	/// </summary>
 	private int _pendingVolumeTiles;
@@ -99,7 +94,6 @@ public sealed partial class ClutterComponent
 					Ownership = ClutterOwnership.Component,
 					Layer = _volumeLayer,
 					Storage = Storage,
-					BodyList = _volumePhysicsBodies,
 					LocalBounds = Bounds,
 					VolumeTransform = WorldTransform,
 					OnComplete = () => _pendingVolumeTiles--
@@ -198,33 +192,9 @@ public sealed partial class ClutterComponent
 
 		var settings = GetCurrentSettings();
 		_volumeLayer ??= gridSystem.GetOrCreateLayer( this, settings );
-		_volumeLayer.ClearAllTiles();
 
-		// Rebuild model instances from storage
-		foreach ( var modelPath in Storage.ModelPaths )
-		{
-			var model = ResourceLibrary.Get<Model>( modelPath );
-			if ( model == null ) continue;
-
-			foreach ( var instance in Storage.GetInstances( modelPath ) )
-			{
-				var t = new Transform( instance.Position, instance.Rotation, instance.Scale );
-
-				_volumeLayer.AddModelInstance( Vector2Int.Zero, new ClutterInstance
-				{
-					Transform = t,
-					Entry = new ClutterEntry { Model = model }
-				} );
-
-				if ( model.Physics?.Parts.Count > 0 )
-				{
-					var body = ClutterGenerationJob.CreateStaticBodyForVolume( model, t, Scene );
-					if ( body != null ) _volumePhysicsBodies.Add( body );
-				}
-			}
-		}
-
-		_volumeLayer.RebuildBatches();
+		// The layer owns both rendering and collision for its instances.
+		_volumeLayer.PopulateFromStorage( Storage );
 	}
 
 	[Button( "Clear" )]
@@ -240,10 +210,6 @@ public sealed partial class ClutterComponent
 		Storage?.ClearAll();
 		_volumeLayer?.ClearAllTiles();
 
-		foreach ( var body in _volumePhysicsBodies )
-			if ( body.IsValid() ) body.Remove();
-		_volumePhysicsBodies.Clear();
-
 		// Ensure any in-progress volume generation UI/state is cleaned up
 		_progressSection?.Dispose();
 		_progressSection = null;
@@ -256,22 +222,31 @@ public sealed partial class ClutterComponent
 			child.Destroy();
 	}
 
+	private IDisposable _boundsUndoScope;
+
 	private void DrawVolumeGizmos()
 	{
+		if ( !Gizmo.Pressed.Any )
+		{
+			_boundsUndoScope?.Dispose();
+			_boundsUndoScope = null;
+		}
+
 		if ( !Gizmo.IsSelected )
 			return;
 
-		using ( Gizmo.Scope( "volume" ) )
+		using ( Gizmo.PushScope( "volume" ) )
 		{
 			Gizmo.Draw.Color = Color.Green.WithAlpha( 0.3f );
-			Gizmo.Draw.LineBBox( Bounds );
-
-			Gizmo.Draw.Color = Color.Green.WithAlpha( 0.05f );
-
-			if ( Gizmo.Control.BoundingBox( "bounds", Bounds, out var newBounds ) )
+			if ( Gizmo.Control.UpdateBoundingBox( "bounds", Bounds, out var newBounds ) )
 			{
+				_boundsUndoScope ??= Scene.Editor?.UndoScope( "Resize Clutter Bounds" ).WithComponentChanges( this ).Push();
+
 				Bounds = newBounds;
 			}
+			Gizmo.Draw.LineBBox( Bounds );
+			Gizmo.Draw.Color = Color.Green.WithAlpha( 0.05f );
+			Gizmo.Draw.BoundingBox( "bounds", Bounds );
 		}
 	}
 }

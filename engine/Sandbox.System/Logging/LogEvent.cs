@@ -33,7 +33,23 @@ namespace Sandbox
 		[Title( "Stack Trace" )]
 		[ReadOnly]
 		[Category( "Stack Trace" )]
-		public string Stack { get; set; }
+		public string Stack
+		{
+			readonly get => _stack ?? _deferredStack?.ToString();
+			set
+			{
+				_stack = value;
+				_deferredStack = null;
+			}
+		}
+
+		string _stack;
+		Sandbox.Diagnostics.LoggedStack _deferredStack;
+
+		/// <summary>
+		/// A stack that's only formatted when <see cref="Stack"/> is read.
+		/// </summary>
+		internal Sandbox.Diagnostics.LoggedStack DeferredStack { init => _deferredStack = value; }
 
 		[Category( "Meta Data" )]
 		[ReadOnly]
@@ -46,7 +62,49 @@ namespace Sandbox
 		[ReadOnly]
 		public int Repeats { get; set; }
 
+		/// <summary>
+		/// For an error, the package assembly it came from ("package.org.ident") - the first on its exception's stack, or
+		/// where it was logged. Null if it didn't come through one, or isn't an error.
+		/// </summary>
+		[Category( "Meta Data" )]
+		[ReadOnly]
+		public string SourceAssembly { get; set; }
+
 		[ReadOnly]
 		public bool IsDiagnostic { get; set; }
+
+		/// <summary>
+		/// A copy for sinks that keep events around: reference-type arguments are held through
+		/// <see cref="WeakReference"/>, so a stored event never keeps a logged object - and whatever it
+		/// references, like a closed scene - alive. Read them back with <see cref="GetArgument"/>.
+		/// </summary>
+		internal readonly LogEvent WithWeakArguments()
+		{
+			if ( Arguments is not { Length: > 0 } arguments )
+				return this;
+
+			var weak = new object[arguments.Length];
+			for ( int i = 0; i < arguments.Length; i++ )
+			{
+				var argument = arguments[i];
+				weak[i] = argument is null || argument is string || argument.GetType().IsValueType ? argument : new WeakReference( argument );
+			}
+
+			var copy = this;
+			copy.Arguments = weak;
+			return copy;
+		}
+
+		/// <summary>
+		/// The argument at <paramref name="index"/>, unwrapping one held by <see cref="WithWeakArguments"/>.
+		/// Null if out of range or already collected.
+		/// </summary>
+		internal readonly object GetArgument( int index )
+		{
+			if ( Arguments is null || index < 0 || index >= Arguments.Length )
+				return null;
+
+			return Arguments[index] is WeakReference weak ? weak.Target : Arguments[index];
+		}
 	}
 }

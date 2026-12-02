@@ -5,6 +5,14 @@ public partial class StickyPopup : Widget
 	public static readonly HashSet<StickyPopup> All = new();
 	public Widget Owner { get; init; }
 
+	readonly List<PanelWindow> childWindows = new();
+
+	internal void AddChildWindow( PanelWindow window )
+	{
+		childWindows.Add( window );
+		FindParentPopup( Owner )?.AddChildWindow( window );
+	}
+
 	public StickyPopup( Widget parent = null ) : base( parent )
 	{
 		MouseTracking = true;
@@ -58,6 +66,8 @@ public partial class StickyPopup : Widget
 
 		scrollArea.Canvas.Layout = Layout.Column();
 		scrollArea.Canvas.Layout.Margin = new( 8, 0, 8, 8 );
+		scrollArea.Canvas.VerticalSizeMode = SizeMode.CanGrow;
+		scrollArea.Canvas.Layout.SizeConstraint = SizeConstraint.SetMinimumSize;
 		scrollArea.Canvas.Name = "StickyPopupCanvas";
 
 		//
@@ -90,8 +100,14 @@ public partial class StickyPopup : Widget
 
 	protected override Vector2 SizeHint()
 	{
-		var totalHeight = Children.Sum( x => x is ScrollArea scrollArea ? scrollArea.Canvas.Height : x.Height );
-		return new Vector2( PreferredWidth, MathF.Min( totalHeight, MaxHeight ) );
+		var contentHeight = Children.Sum( x => x is ScrollArea { Canvas: { } canvas }
+			? MathF.Max( canvas.Height, canvas.MinimumHeight )
+			: x.Height );
+
+		var size = base.SizeHint();
+		size.x = MathF.Max( size.x, PreferredWidth );
+		size.y = MathF.Min( MathF.Max( size.y, contentHeight ), MaxHeight );
+		return size;
 	}
 
 	protected override void DoLayout()
@@ -193,10 +209,23 @@ public partial class StickyPopup : Widget
 	[EditorEvent.Frame]
 	void OnFrame()
 	{
-		// If the application isn't in focus, destroy the popup
-		if ( !Application.FocusWidget.IsValid() )
+		if ( !Owner.IsValid() || !Owner.Visible )
 		{
 			Destroy();
+			return;
+		}
+		// A child editor uses its own window. Keep its property controls alive until it closes.
+		var childClosed = childWindows.RemoveAll( window => !window.IsOpen ) > 0;
+		if ( !Application.FocusWidget.IsValid() && childWindows.Count == 0 )
+		{
+			if ( childClosed )
+			{
+				Focus();
+			}
+			else
+			{
+				Destroy();
+			}
 			return;
 		}
 

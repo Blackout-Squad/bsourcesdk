@@ -12,6 +12,8 @@ public enum SoundFormat : byte
 	PCM8,
 	MP3,
 	ADPCM,
+	Opus,
+	Vorbis,
 };
 
 /// <summary>
@@ -20,7 +22,7 @@ public enum SoundFormat : byte
 public partial class SoundFile : Resource, IValid, IAudioSegment
 {
 	/// <summary>
-	/// Options for creating a sound from raw PCM data via <see cref="FromPcm(string, Span{byte}, PcmOptions)"/>.
+	/// Options for creating a sound from raw PCM data via <see cref="FromPcm(string, Span{byte}, PcmOptions?)"/>.
 	/// </summary>
 	public struct PcmOptions()
 	{
@@ -56,22 +58,28 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	}
 
 	/// <summary>
-	/// Options for creating a sound from WAV or MP3 data via <see cref="FromWav(string, Span{byte}, LoadOptions)"/> or <see cref="FromMp3(string, Span{byte}, LoadOptions)"/>.
+	/// Options for creating a sound from WAV or MP3 data via <see cref="FromWav(string, Span{byte}, LoadOptions?)"/> or <see cref="FromMp3(string, Span{byte}, LoadOptions?)"/>.
+	/// Left alone, a WAV loops as its own "cue " chunk declares.
 	/// </summary>
 	public struct LoadOptions()
 	{
 		/// <summary>
-		/// Whether the sound should loop. Overridden by <see cref="LoopStart"/>/<see cref="LoopEnd"/> if set.
+		/// Extract a zero-based source channel as mono; null preserves the file's channels.
+		/// Sounds are cached by filename, so give each channel its own filename.
+		/// </summary>
+		public int? Channel { get; set; }
+		/// <summary>
+		/// Loop the whole sound. Overridden by <see cref="LoopStart"/>/<see cref="LoopEnd"/> if set.
 		/// </summary>
 		public bool Loop { get; set; } = false;
 
 		/// <summary>
-		/// Start sample of the loop region. -1 means no loop.
+		/// Start sample of the loop region. -1 uses whatever the file declares.
 		/// </summary>
 		public int LoopStart { get; set; } = -1;
 
 		/// <summary>
-		/// End sample of the loop region. 0 means end of sound.
+		/// End sample of the loop region. 0 uses whatever the file declares.
 		/// </summary>
 		public int LoopEnd { get; set; } = 0;
 	}
@@ -79,12 +87,10 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	internal CSfxTable native;
 	internal VSound_t sound;
 
-	internal static Dictionary<string, SoundFile> Loaded = new();
-
-	/// <summary>
-	/// Ran when the file is reloaded/recompiled, etc.
-	/// </summary>
-	public Action OnSoundReloaded { get; set; }
+	// Keyed by resource path ("sounds/foo.vsnd"). Wrappers are created here both by
+	// game code asking for a sound and by the resource system loading one - the key
+	// has to match either way, so normalize case and slashes.
+	internal static Dictionary<string, SoundFile> Loaded = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>
 	/// true if sound is loaded
@@ -181,7 +187,7 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	{
 		Shutdown();
 
-		Loaded = new Dictionary<string, SoundFile>();
+		Loaded = new Dictionary<string, SoundFile>( StringComparer.OrdinalIgnoreCase );
 	}
 
 	internal static void Shutdown()
@@ -223,8 +229,6 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	{
 		if ( native.IsValid )
 			sound = native.GetSound();
-
-		OnSoundReloaded?.Invoke();
 	}
 
 	/// <summary>
@@ -236,13 +240,15 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	{
 		ThreadSafe.AssertIsMainThread( "SoundFile.Load" );
 
+		filename = filename.Replace( '\\', '/' );
+
 		if ( !filename.EndsWith( ".vsnd", StringComparison.OrdinalIgnoreCase ) )
 			filename = System.IO.Path.ChangeExtension( filename, "vsnd" );
 
 		if ( Loaded.TryGetValue( filename, out var soundFile ) )
 			return soundFile;
 
-		if ( Mounting.Directory.TryLoad( filename, Mounting.ResourceType.Sound, out object sound ) && sound is SoundFile s )
+		if ( Mounting.Directory.TryLoad( filename, out object sound ) && sound is SoundFile s )
 			return s;
 
 		var soundFilePointer = g_pSoundSystem.PrecacheSound( filename );
@@ -266,6 +272,8 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 		if ( Application.IsHeadless )
 			return null;
 
+		ValidatePcmLayout( data.Length, channels, format, sampleCount, ref loopStart, ref loopEnd );
+
 		fixed ( byte* pData = data )
 		{
 			var sfx = g_pSoundSystem.CreateSound( filename, channels, (int)rate, format, (int)sampleCount, duration, loopStart, loopEnd, (IntPtr)pData, data.Length );
@@ -283,15 +291,45 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 		}
 	}
 
+	internal static void ValidatePcmLayout( int dataLength, int channels, int format, uint sampleCount, ref int loopStart, ref int loopEnd )
+	{
+		if ( channels is < 1 or > byte.MaxValue )
+			throw new ArgumentException( $"Unsupported channel count: {channels}" );
+
+		if ( sampleCount > int.MaxValue )
+			throw new ArgumentException( "Sample count is too large" );
+
+		// Native frame size per format: 0 = PCM16, 1 = PCM8, 3 = ADPCM (one byte per frame)
+		long frameSize = format switch
+		{
+			0 => channels * 2L,
+			1 => channels,
+			3 => 1,
+			_ => throw new ArgumentException( $"Unsupported format: {format}" )
+		};
+
+		if ( sampleCount * frameSize > dataLength )
+			throw new ArgumentException( "Sample count exceeds the supplied data" );
+
+		if ( loopEnd < 0 || loopEnd > sampleCount )
+			loopEnd = 0;
+
+		long loopLimit = loopEnd > 0 ? loopEnd : sampleCount;
+		if ( loopStart < -1 || loopStart >= loopLimit )
+			loopStart = -1;
+	}
+
 	/// <summary>
 	/// Create a sound from raw PCM data.
 	/// </summary>
 	/// <param name="filename">Sound name</param>
 	/// <param name="data">Raw interleaved PCM data</param>
-	/// <param name="options">PCM format and loop options</param>
-	public static unsafe SoundFile FromPcm( string filename, Span<byte> data, PcmOptions options = default )
+	/// <param name="pcmOptions">PCM format and loop options</param>
+	public static unsafe SoundFile FromPcm( string filename, Span<byte> data, PcmOptions? pcmOptions = null )
 	{
 		ThreadSafe.AssertIsMainThread( "SoundFile.FromPcm" );
+
+		var options = pcmOptions ?? new PcmOptions();
 
 		if ( !filename.EndsWith( ".vsnd", StringComparison.OrdinalIgnoreCase ) )
 			filename = System.IO.Path.ChangeExtension( filename, "vsnd" );
@@ -317,10 +355,12 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	/// </summary>
 	/// <param name="filename">Sound name</param>
 	/// <param name="data">WAV file data</param>
-	/// <param name="options">Loop options</param>
-	public static unsafe SoundFile FromWav( string filename, Span<byte> data, LoadOptions options = default )
+	/// <param name="loadOptions">Loop options</param>
+	public static unsafe SoundFile FromWav( string filename, Span<byte> data, LoadOptions? loadOptions = null )
 	{
 		ThreadSafe.AssertIsMainThread( "SoundFile.FromWav" );
+
+		var options = loadOptions ?? new LoadOptions();
 
 		if ( !filename.EndsWith( ".vsnd", StringComparison.OrdinalIgnoreCase ) )
 			filename = System.IO.Path.ChangeExtension( filename, "vsnd" );
@@ -332,6 +372,7 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 			throw new ArgumentException( "Invalid data" );
 
 		var soundData = SoundData.FromWav( data );
+		if ( options.Channel is { } channel ) soundData.SelectChannel( channel );
 		var pcmData = soundData.PCMData ?? throw new ArgumentException( "Invalid WAV" );
 
 		var format = 0;
@@ -345,8 +386,10 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 			format = 3;
 		}
 
-		var loopStart = options.LoopStart >= 0 ? options.LoopStart : (options.Loop ? 0 : -1);
-		var loopEnd = options.LoopEnd;
+		// A WAV can declare its own loop with a "cue " chunk, which is what sound editors write.
+		// An explicit option still wins.
+		var loopStart = options.LoopStart >= 0 ? options.LoopStart : (options.Loop ? 0 : soundData.LoopStart);
+		var loopEnd = options.LoopEnd != 0 ? options.LoopEnd : soundData.LoopEnd;
 
 		return Create( filename, pcmData, soundData.Channels, soundData.SampleRate, format, soundData.SampleCount, soundData.Duration, loopStart, loopEnd );
 	}
@@ -356,10 +399,12 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	/// </summary>
 	/// <param name="filename">Sound name</param>
 	/// <param name="data">MP3 file data</param>
-	/// <param name="options">Loop options</param>
-	public static unsafe SoundFile FromMp3( string filename, Span<byte> data, LoadOptions options = default )
+	/// <param name="loadOptions">Loop options</param>
+	public static unsafe SoundFile FromMp3( string filename, Span<byte> data, LoadOptions? loadOptions = null )
 	{
 		ThreadSafe.AssertIsMainThread( "SoundFile.FromMp3" );
+
+		var options = loadOptions ?? new LoadOptions();
 
 		if ( !filename.EndsWith( ".vsnd", StringComparison.OrdinalIgnoreCase ) )
 			filename = System.IO.Path.ChangeExtension( filename, "vsnd" );
@@ -371,6 +416,7 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 			throw new ArgumentException( "Invalid data" );
 
 		var soundData = SoundData.FromMP3( data );
+		if ( options.Channel is { } channel ) soundData.SelectChannel( channel );
 		var pcmData = soundData.PCMData ?? throw new ArgumentException( "Invalid MP3" );
 
 		var format = 0;
@@ -390,15 +436,80 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 		return Create( filename, pcmData, soundData.Channels, soundData.SampleRate, format, soundData.SampleCount, soundData.Duration, loopStart, loopEnd );
 	}
 
+	/// <summary>Decode mono or stereo Opus packets at 48 kHz.</summary>
+	public static SoundFile FromOpusPackets( string filename, int channels, IReadOnlyList<ReadOnlyMemory<byte>> packets )
+		=> FromOpusPackets( filename, channels, packets, 48000 );
+
+	/// <summary>Decode mono or stereo Opus packets at an output rate of 8, 12, 16, 24 or 48 kHz.
+	/// A sound can contain up to 16,384 packets, 65,535 bytes per packet, 16 MiB of encoded audio and 32 MiB of PCM.
+	/// Sounds are cached by filename. Use a separate filename for each output rate.</summary>
+	public static unsafe SoundFile FromOpusPackets( string filename, int channels, IReadOnlyList<ReadOnlyMemory<byte>> packets, int sampleRate )
+	{
+		ThreadSafe.AssertIsMainThread();
+		ArgumentException.ThrowIfNullOrWhiteSpace( filename );
+		if ( filename.Contains( '\0' ) ) throw new ArgumentException( "Sound names cannot contain a null character.", nameof( filename ) );
+		ArgumentNullException.ThrowIfNull( packets );
+		if ( channels is not (1 or 2) ) throw new ArgumentOutOfRangeException( nameof( channels ) );
+		if ( sampleRate is not (8000 or 12000 or 16000 or 24000 or 48000) ) throw new ArgumentOutOfRangeException( nameof( sampleRate ) );
+		if ( Application.IsHeadless ) return null;
+
+		int count = packets.Count;
+		if ( count is <= 0 or > 16384 ) throw new ArgumentOutOfRangeException( nameof( packets ) );
+		filename = System.IO.Path.ChangeExtension( filename.Replace( '\\', '/' ), "vsnd" );
+		if ( Loaded.TryGetValue( filename, out var cached ) ) return cached;
+
+		const int maxPacketBytes = ushort.MaxValue;
+		const int maxInputBytes = 16 * 1024 * 1024;
+		const int maxPcmBytes = 32 * 1024 * 1024;
+		int maxFrames = sampleRate * 120 / 1000; // Maximum duration of an Opus packet.
+		int frameSize = channels * sizeof( short );
+		int encoded = 0;
+		byte[] input = new byte[maxPacketBytes];
+		byte[] decoded = new byte[maxFrames * frameSize];
+		using var pcm = new System.IO.MemoryStream( 32 * 1024 );
+		var decoder = NativeEngine.OpusDecoder.Open( sampleRate, channels );
+		if ( decoder.IsNull ) throw new InvalidOperationException( "Could not allocate an Opus decoder." );
+		try
+		{
+			for ( int i = 0; i < count; i++ )
+			{
+				var packet = packets[i].Span;
+				int size = packet.Length;
+				if ( size is <= 0 or > maxPacketBytes || size > maxInputBytes - encoded )
+					throw new ArgumentException( "Opus packet data exceeds the allowed input range.", nameof( packets ) );
+				encoded += size;
+				packet.CopyTo( input );
+
+				int frames;
+				fixed ( byte* src = input, dst = decoded )
+				{
+					frames = decoder.Decode( (IntPtr)src, size, (IntPtr)dst, maxFrames );
+				}
+				if ( frames <= 0 || frames > maxFrames ) throw new ArgumentException( "Invalid Opus packet.", nameof( packets ) );
+				int bytes = frames * frameSize;
+				if ( bytes > maxPcmBytes - pcm.Length ) throw new ArgumentException( "Decoded sound is too large.", nameof( packets ) );
+				pcm.Write( decoded, 0, bytes );
+			}
+			uint samples = (uint)(pcm.Length / frameSize);
+			return Create( filename, pcm.GetBuffer().AsSpan( 0, (int)pcm.Length ), channels, (uint)sampleRate, 0, samples, samples / (float)sampleRate, -1, 0 );
+		}
+		finally
+		{
+			decoder.Close();
+		}
+	}
+
 	/// <summary>
 	/// Load sound from OGG vorbis.
 	/// </summary>
 	/// <param name="filename">Sound name</param>
 	/// <param name="data">OGG file data</param>
-	/// <param name="options">Loop options</param>
-	public static unsafe SoundFile FromOgg( string filename, Span<byte> data, LoadOptions options = default )
+	/// <param name="loadOptions">Loop options</param>
+	public static unsafe SoundFile FromOgg( string filename, Span<byte> data, LoadOptions? loadOptions = null )
 	{
 		ThreadSafe.AssertIsMainThread( "SoundFile.FromOgg" );
+
+		var options = loadOptions ?? new LoadOptions();
 
 		if ( !filename.EndsWith( ".vsnd", StringComparison.OrdinalIgnoreCase ) )
 			filename = System.IO.Path.ChangeExtension( filename, "vsnd" );
@@ -410,6 +521,7 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 			throw new ArgumentException( "Invalid data" );
 
 		var soundData = SoundData.FromOGG( data );
+		if ( options.Channel is { } channel ) soundData.SelectChannel( channel );
 		var pcmData = soundData.PCMData ?? throw new ArgumentException( "Invalid OGG file" );
 
 		var format = 0;
@@ -501,9 +613,17 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 	};
 
 	/// <summary>
-	/// Request decompressed audio samples.
+	/// Request decompressed audio samples. Multi-channel sounds are downmixed to mono.
 	/// </summary>
-	public async Task<short[]> GetSamplesAsync()
+	public Task<short[]> GetSamplesAsync() => GetSamplesAsync( false );
+
+	/// <summary>
+	/// Request decompressed audio samples. Stereo sounds keep both channels, interleaved
+	/// (L,R,L,R..). Sounds with any other channel count are downmixed to mono.
+	/// </summary>
+	public Task<short[]> GetSamplesInterleavedAsync() => GetSamplesAsync( true );
+
+	async Task<short[]> GetSamplesAsync( bool interleaved )
 	{
 		if ( native.IsNull )
 			return null;
@@ -523,6 +643,10 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 			}
 		}
 
+		// make sure the sound handle is valid so things like Channels work below
+		if ( !sound.IsValid )
+			sound = native.GetSound();
+
 		timeout = 0;
 
 		using ( var mixer = native.CreateMixer() )
@@ -532,6 +656,9 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 
 			while ( !mixer.IsReadyToMix() )
 			{
+				// A decoder failure is terminal, not an async load still in progress.
+				if ( !mixer.ShouldContinueMixing() ) return null;
+
 				await Task.Yield();
 
 				if ( timeout > 10 )
@@ -543,11 +670,11 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 			}
 
 
-			return GetSamples();
+			return GetSamples( interleaved );
 		}
 	}
 
-	unsafe short[] GetSamples()
+	unsafe short[] GetSamples( bool interleaved )
 	{
 		int sampleCount = native.GetSampleCount();
 		if ( sampleCount == 0 )
@@ -555,12 +682,22 @@ public partial class SoundFile : Resource, IValid, IAudioSegment
 			return null;
 		}
 
+		// the native interleaved path only preserves stereo - anything else comes back mono
+		if ( interleaved && Channels == 2 )
+		{
+			sampleCount *= 2;
+		}
+
 		// TODO: do something better than allocating an array each time?
 		var samples = new short[sampleCount];
 
 		fixed ( short* memory = &samples[0] )
 		{
-			if ( !native.GetSamples( (IntPtr)memory, (uint)sampleCount ) )
+			var ok = interleaved
+				? native.GetSamplesInterleaved( (IntPtr)memory, (uint)sampleCount )
+				: native.GetSamples( (IntPtr)memory, (uint)sampleCount );
+
+			if ( !ok )
 				return null;
 		}
 

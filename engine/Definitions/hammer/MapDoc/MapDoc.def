@@ -1,5 +1,6 @@
-﻿
+
 #include "mapdoclib/mapdoc.h"
+#include "datamodel/idatamodel.h"
 
 //
 // CMapDoc - stores an open map/document, including the tree of objects that represent the world.
@@ -8,6 +9,15 @@
 [Handle:Editor.MapDoc.MapDocument]
 native class CMapDoc as NativeMapDoc.CMapDoc
 {
+    inline bool SerializeVmap( CUtlBuffer buffer )
+    {
+        self->PreSaveContents();
+        auto *root = self->GetRootElement();
+        bool success = root && g_pDataModel->Serialize( *buffer, "binary", "vmap", root->GetHandle() );
+        self->PostSaveContents();
+        return success;
+    }
+
     CMapWorld GetMapWorld();
     string GetPathName();
     CSelection GetSelection();
@@ -46,5 +56,20 @@ native class CMapDoc as NativeMapDoc.CMapDoc
     inline void CreateStaticOverlay()
     {
         self->AddObjectToDocument( CREATE_MAP_NODE( CMapStaticOverlay, self->GetFileId() ) );
+    }
+
+    //
+    // Duplicate a node and its children into the same parent the way Hammer's own clone does -
+    // the copies get fresh node ids, references between them are remapped, and they're kept for undo.
+    //
+    inline CMapNode CloneObject( CMapNode node )
+    {
+        CUtlVector< CMapNode* > objects;
+        objects.AddToTail( node );
+
+        CUtlVector< CMapNode* > newObjects;
+        self->CloneObjects( objects, CLONE_DO_NOT_CHANGE_SELECTION, nullptr, nullptr, &newObjects );
+
+        return newObjects.Count() > 0 ? newObjects[0] : (CMapNode*)nullptr;
     }
 }

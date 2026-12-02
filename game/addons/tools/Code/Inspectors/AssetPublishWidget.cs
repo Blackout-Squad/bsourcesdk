@@ -36,29 +36,11 @@ sealed class AssetPublishWidget : Widget, AssetSystem.IEventListener
 		Paint.DrawRect(LocalRect);
 	}
 
-	ResourcePublishContext BuildPubishContext()
-	{
-		var context = new ResourcePublishContext();
-
-		// pre fill?
-
-		var resource = Asset.LoadResource();
-		if (resource == null)
-		{
-			return context;
-		}
-
-		if (resource is Resource res)
-		{
-			res.ConfigurePublishing(context);
-		}
-
-		return context;
-	}
+	ResourcePublishContext BuildPublishContext() => Asset.Publishing.BuildPublishContext();
 
 	void StartBuild()
 	{
-		var context = BuildPubishContext();
+		var context = BuildPublishContext();
 
 		Layout.Clear(true);
 
@@ -117,14 +99,16 @@ sealed class AssetPublishWidget : Widget, AssetSystem.IEventListener
 		var upload = Layout.Add(new IconButton("upload"));
 		upload.ToolTip = "Publish";
 		upload.Background = Theme.Green;
-		upload.OnClick = () => OpenProjectWindow(addon);
+		upload.OnClick = () => OpenProjectWindow();
 
 		var settings = Layout.Add(new IconButton("settings"));
 		settings.ToolTip = "Settings";
 		settings.OnClick = () => ProjectSettingsWindow.OpenForProject(addon);
 
-		var package = await Package.FetchAsync(addon.Config.FullIdent, false);
-		if (package is not null)
+		var package = await Package.FetchAsync( addon.Config.FullIdent, false );
+		if ( !Layout.IsValid() ) return;
+
+		if ( package is not null )
 		{
 			var view = Layout.Add(new IconButton("launch"));
 			view.ToolTip = "Open Web";
@@ -134,9 +118,13 @@ sealed class AssetPublishWidget : Widget, AssetSystem.IEventListener
 		Update();
 	}
 
-	void OpenProjectWindow(Project project)
+	void OpenProjectWindow()
 	{
-		var w = PublishWizard.Open(project, BuildPubishContext());
+		var context = BuildPublishContext();
+
+		var project = Asset.Publishing.CreateTemporaryProject();
+
+		PublishWizard.Open( project, context );
 	}
 }
 

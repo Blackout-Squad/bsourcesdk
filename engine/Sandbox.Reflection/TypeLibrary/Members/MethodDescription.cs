@@ -7,7 +7,7 @@ namespace Sandbox;
 ///
 /// Returned by <see cref="Internal.TypeLibrary"/> and <see cref="Sandbox.TypeDescription"/>.
 /// </summary>
-public sealed class MethodDescription : MemberDescription
+public sealed partial class MethodDescription : MemberDescription
 {
 	/// <summary>
 	/// Returns true - because this is a method
@@ -56,6 +56,7 @@ public sealed class MethodDescription : MemberDescription
 		IsFamily = x.IsFamily;
 		IsVirtual = x.IsVirtual;
 		IsSpecialName = x.IsSpecialName;
+		OperatorKind = ClassifyOperator( x );
 		parameters = x.GetParameters();
 
 		base.Init( x );
@@ -123,10 +124,10 @@ public sealed class MethodDescription : MemberDescription
 	/// Creates a delegate bound to this method.
 	/// </summary>
 	/// <typeparam name="T">Delegate type</typeparam>
-	public T CreateDelegate<T>()
-		where T : Delegate
+	public T CreateDelegate<T>() where T : Delegate
 	{
-		return (T)Delegate.CreateDelegate( typeof( T ), methodInfo, true );
+		DelegateSignature.Validate( typeof( T ), methodInfo );
+		return methodInfo.CreateDelegate<T>();
 	}
 
 	/// <summary>
@@ -134,10 +135,10 @@ public sealed class MethodDescription : MemberDescription
 	/// </summary>
 	/// <typeparam name="T">Delegate type</typeparam>
 	/// <param name="target">Value for the first parameter / target object</param>
-	public T CreateDelegate<T>( object target )
-		where T : Delegate
+	public T CreateDelegate<T>( object target ) where T : Delegate
 	{
-		return (T)Delegate.CreateDelegate( typeof( T ), target, methodInfo, true );
+		DelegateSignature.Validate( typeof( T ), methodInfo );
+		return methodInfo.CreateDelegate<T>( target );
 	}
 
 	/// <summary>
@@ -146,7 +147,8 @@ public sealed class MethodDescription : MemberDescription
 	/// <param name="delegateType">Delegate type to create</param>
 	public Delegate CreateDelegate( Type delegateType )
 	{
-		return Delegate.CreateDelegate( delegateType, methodInfo, true );
+		DelegateSignature.Validate( delegateType, methodInfo );
+		return methodInfo.CreateDelegate( delegateType );
 	}
 
 	/// <summary>
@@ -156,6 +158,7 @@ public sealed class MethodDescription : MemberDescription
 	/// <param name="target">Value for the first parameter / target object</param>
 	public Delegate CreateDelegate( Type delegateType, object target )
 	{
-		return Delegate.CreateDelegate( delegateType, target, methodInfo, true );
+		DelegateSignature.Validate( delegateType, methodInfo );
+		return methodInfo.CreateDelegate( delegateType, target );
 	}
 }

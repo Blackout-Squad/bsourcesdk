@@ -206,22 +206,43 @@ public partial class ClothingContainer
 	/// <summary>
 	/// Return a list of bodygroups and what their value should be
 	/// </summary>
-	public IEnumerable<(string name, int value)> GetBodyGroups( IEnumerable<Clothing> items, Model model = null )
+	public IEnumerable<(string name, int value)> GetBodyGroups( IEnumerable<Clothing> items, Model model = null ) => GetBodyGroups( items, model, hiddenOnly: false );
+
+	static readonly Sandbox.Clothing.BodyGroups[] BodyParts = Enum.GetValues<Sandbox.Clothing.BodyGroups>();
+
+	/// <summary>
+	/// Returns the choices to apply to the body. Set <paramref name="hiddenOnly"/> to preserve choices on uncovered parts.
+	/// </summary>
+	internal IEnumerable<(string name, int value)> GetBodyGroups( IEnumerable<Clothing> items, Model model, bool hiddenOnly )
 	{
 		var mask = items.Where( x => x.IsValid() ).Select( x => x.HideBody ).DefaultIfEmpty().Aggregate( ( a, b ) => a | b );
 
-		yield return ("Head", (mask & Sandbox.Clothing.BodyGroups.Head) != 0 ? HiddenChoice( model, "Head" ) : 0);
-		yield return ("Chest", (mask & Sandbox.Clothing.BodyGroups.Chest) != 0 ? HiddenChoice( model, "Chest" ) : 0);
-		yield return ("Legs", (mask & Sandbox.Clothing.BodyGroups.Legs) != 0 ? HiddenChoice( model, "Legs" ) : 0);
-		yield return ("Hands", (mask & Sandbox.Clothing.BodyGroups.Hands) != 0 ? HiddenChoice( model, "Hands" ) : 0);
-		yield return ("Feet", (mask & Sandbox.Clothing.BodyGroups.Feet) != 0 ? HiddenChoice( model, "Feet" ) : 0);
+		foreach ( var part in BodyParts )
+		{
+			bool hidden = (mask & part) != 0;
+			if ( hiddenOnly && !hidden ) continue;
+
+			var name = part.ToString();
+			yield return (name, hidden ? HiddenChoice( model, name ) : 0);
+		}
 	}
 
 	/// <summary>
-	/// The hidden choice is always the last bodygroup choice (empty mesh).
+	/// An empty mesh choice hides a part. Older models without one use their last choice when covered.
 	/// </summary>
-	static int HiddenChoice( Model model, string name ) =>
-		model?.Parts?.All?.FirstOrDefault( x => x.Name.Equals( name, StringComparison.OrdinalIgnoreCase ) )?.Choices?.Count - 1 ?? 1;
+	static int HiddenChoice( Model model, string name )
+	{
+		var choices = model?.Parts.All.FirstOrDefault( x => x.Name.Equals( name, StringComparison.OrdinalIgnoreCase ) )?.Choices;
+		if ( choices is null ) return 1;
+
+		for ( int i = choices.Count - 1; i >= 0; --i )
+		{
+			if ( choices[i].Mask == 0 )
+				return i;
+		}
+
+		return choices.Count - 1;
+	}
 
 
 	IEnumerable<Entry> GetSerializedEntities()
@@ -246,6 +267,14 @@ public partial class ClothingContainer
 			Age,
 			Tint,
 			PrefersHuman,
+			EyeColor,
+			EyeAlign,
+			NeckSize,
+			WaistSize,
+			ChestSize,
+			HeadShape,
+			NoseSize,
+			ChinSize,
 		};
 
 		var options = new JsonSerializerOptions( JsonSerializerOptions.Default ) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
@@ -258,6 +287,14 @@ public partial class ClothingContainer
 	public void Deserialize( string json )
 	{
 		Clothing.Clear();
+		NeckSize = AvatarDefaults.NeckSize;
+		WaistSize = AvatarDefaults.WaistSize;
+		ChestSize = AvatarDefaults.ChestSize;
+		HeadShape = AvatarDefaults.HeadShape;
+		NoseSize = AvatarDefaults.NoseSize;
+		ChinSize = AvatarDefaults.ChinSize;
+		EyeColor = AvatarDefaults.EyeColor;
+		EyeAlign = AvatarDefaults.EyeAlign;
 
 		if ( string.IsNullOrWhiteSpace( json ) )
 			return;
@@ -278,7 +315,16 @@ public partial class ClothingContainer
 				DisplayName = (string)(jso["DisplayName"]);
 				Age = (float)(jso["Age"] ?? 0.0f);
 				Tint = (float)(jso["Tint"] ?? 0.0f);
+				EyeColor = (float)(jso["EyeColor"] ?? AvatarDefaults.EyeColor);
+				EyeAlign = (float)(jso["EyeAlign"] ?? AvatarDefaults.EyeAlign);
 				PrefersHuman = (bool)(jso["PrefersHuman"] ?? false);
+
+				NeckSize = (float)(jso["NeckSize"] ?? AvatarDefaults.NeckSize);
+				WaistSize = (float)(jso["WaistSize"] ?? AvatarDefaults.WaistSize);
+				ChestSize = (float)(jso["ChestSize"] ?? AvatarDefaults.ChestSize);
+				HeadShape = (float)(jso["HeadShape"] ?? AvatarDefaults.HeadShape);
+				NoseSize = (float)(jso["NoseSize"] ?? AvatarDefaults.NoseSize);
+				ChinSize = (float)(jso["ChinSize"] ?? AvatarDefaults.ChinSize);
 			}
 		}
 		catch ( System.Exception e )

@@ -7,7 +7,7 @@ namespace Editor.MeshEditor;
 /// <b>Shift</b> - extrude selection
 /// </summary>
 [Title( "Rotate" )]
-[Icon( "360" )]
+[Icon( "meshtools/move_modes/rotate.png" )]
 [Alias( "mesh.rotate.mode" )]
 [Order( 1 )]
 public sealed class RotateMode : MoveMode
@@ -20,7 +20,7 @@ public sealed class RotateMode : MoveMode
 	{
 		_moveDelta = Rotation.Identity;
 		_basis = tool.CalculateSelectionBasis();
-		_origin = tool.Pivot;
+		_origin = tool.Pivot.Position;
 	}
 
 	protected override void OnUpdate( SelectionTool tool )
@@ -30,14 +30,20 @@ public sealed class RotateMode : MoveMode
 			Gizmo.Hitbox.DepthBias = 0.01f;
 			Gizmo.Hitbox.CanInteract = CanUseGizmo;
 
-			if ( Gizmo.Control.Rotate( "rotation", Rotation.Identity, out Rotation rotationDelta ) )
+			if ( Gizmo.Control.UpdateRotation( "rotation", Rotation.Identity, out Rotation rotationDelta ) )
 			{
 				_moveDelta = Gizmo.Snap( rotationDelta );
 
-				tool.StartDrag();
-				tool.Rotate( _origin, _basis, _moveDelta );
-				tool.UpdateDrag();
+				if ( tool.DragStarted || _moveDelta != Rotation.Identity )
+				{
+					tool.StartDrag();
+					tool.Rotate( _origin, _basis, _moveDelta );
+					tool.UpdateDrag();
+				}
 			}
+			if ( !tool.GlobalSpace )
+				Gizmo.Transform = Gizmo.Transform.WithRotation( _basis * _moveDelta );
+			Gizmo.Draw.Rotate( "rotation" );
 		}
 
 		if ( Gizmo.Pressed.Any && _moveDelta != Rotation.Identity )

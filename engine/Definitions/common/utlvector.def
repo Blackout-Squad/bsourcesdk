@@ -9,7 +9,7 @@ native class CUtlVector<CUtlString> as NativeEngine.CUtlVectorString
 
 	int Count();
 	void SetCount( int count );
-	CUtlString Element( int i );
+	string Element( int i );
 }
 
 native class CUtlVector<Vector> as NativeEngine.CUtlVectorVector
@@ -30,6 +30,10 @@ native class CUtlVector<float> as NativeEngine.CUtlVectorFloat
 	int Count();
 	void SetCount( int count );
 	float Element( int i );
+	inline void Add( float value )
+	{
+		self->AddToTail( value );
+	}
 }
 
 native class CUtlVector<uint32> as NativeEngine.CUtlVectorUInt32

@@ -33,8 +33,12 @@ public static partial class SceneExtensions
 		var session = SceneEditorSession.Resolve( component );
 		using var scene = session.Scene.Push();
 
+		using var blobs = BlobDataSerializer.Capture();
+
 		var result = component.Serialize();
 		if ( result is null ) return;
+
+		blobs.SaveTo( result );
 		EditorUtility.Clipboard.Copy( result.ToString() );
 	}
 
@@ -54,6 +58,8 @@ public static partial class SceneExtensions
 
 			var session = SceneEditorSession.Resolve( target );
 			using var scene = session.Scene.Push();
+			using var blobs = BlobDataSerializer.LoadFrom( pastedJso );
+
 			using ( session.UndoScope( "Paste Component Values" ).WithComponentChanges( target ).Push() )
 			{
 				pastedJso.AsObject().Remove( "__guid" );
@@ -98,6 +104,8 @@ public static partial class SceneExtensions
 				Log.Warning( $"TypeLibrary couldn't find {nameof( Component )} type {pastedJso["__type"]}" );
 				return;
 			}
+
+			using var blobs = BlobDataSerializer.LoadFrom( pastedJso );
 
 			using ( session.UndoScope( $"Paste {componentType.Name} As New" ).WithComponentCreations().Push() )
 			{
@@ -148,11 +156,11 @@ public static partial class SceneExtensions
 
 	public static void EnableEditorPhysics( this Scene scene, bool enabled )
 	{
-		var system = scene.GetSystem<ScenePhysicsSystem>();
-		if ( system is null )
-			return;
+		if ( scene.GetSystem<ScenePhysicsSystem>() is { } system )
+			system.Enabled = enabled;
 
-		system.Enabled = enabled;
+		if ( scene.GetSystem<ScenePhysics2dSystem>() is { } system2d )
+			system2d.Enabled = enabled;
 	}
 
 	public static void SetTargetTransform( this Rigidbody body, Transform? tx )

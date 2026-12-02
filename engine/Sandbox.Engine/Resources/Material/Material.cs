@@ -40,6 +40,12 @@ public sealed partial class Material : Resource, IBlowoutMaterial
 	public BlowoutMaterialHandle Handle => new BlowoutMaterialHandle();
 
 	/// <summary>
+	/// Made with <see cref="Create(string, string, bool)"/> or <see cref="CreateCopy"/> rather than loaded, so a
+	/// reference to it can't be saved and loaded again.
+	/// </summary>
+	internal bool IsRuntime { get; private set; }
+
+	/// <summary>
 	/// Private constructor, use <see cref="FromNative(IMaterial, string)"/>
 	/// </summary>
 	/// <param name="native"></param>
@@ -52,7 +58,7 @@ public sealed partial class Material : Resource, IBlowoutMaterial
 		this.native = native;
 		this.Name = name;
 
-		RegisterWeakResourceId( name );
+		RegisterWeakResourceId( name, native.GetGuid() );
 
 		CRenderAttributes attributes = this.native.GetRenderAttributes();
 		Attributes = new RenderAttributes( attributes );
@@ -70,6 +76,10 @@ public sealed partial class Material : Resource, IBlowoutMaterial
 			var n = native;
 			native = default;
 
+			// Evict from NativeResourceCache, as Texture does, so a material native makes later at the same address gets a
+			// wrapper of its own rather than this dead one
+			NativeResourceCache.Remove( n.GetBindingPtr().ToInt64() );
+
 			MainThread.Queue( () => n.DestroyStrongHandle() );
 		}
 
@@ -81,7 +91,46 @@ public sealed partial class Material : Resource, IBlowoutMaterial
 	/// </summary>
 	public Material CreateCopy( string name = null )
 	{
-		return FromNative( MaterialSystem2.CreateProceduralMaterialCopy( native, 0, true ), name );
+		var copy = FromNative( MaterialSystem2.CreateProceduralMaterialCopy( native, 0, true ), name );
+		if ( copy is not null )
+		{
+			copy.anonymousShader = anonymousShader;
+			copy.IsRuntime = true;
+			copy.IsCopy = true;
+			// The native copy merges raw buffer pointers, so the copy needs its own bindings
+			Attributes?.MergeUsedBuffersTo( copy.Attributes );
+		}
+		return copy;
+	}
+
+	/// <summary>
+	/// Made by <see cref="CreateCopy"/>: nothing shares it unless handed on, so what made it can free it (<see cref="ReleaseCopy"/>).
+	/// </summary>
+	internal bool IsCopy { get; private set; }
+
+	bool releaseQueued;
+
+	/// <summary>
+	/// Free a copy made by <see cref="CreateCopy"/> at the end of this frame, once everything has rendered, rather than whenever
+	/// the GC finalizes it: its strong handle goes then, and with native's last reference its material and layers. What drew
+	/// it must have let go of it by then (its scene object deleted, or given another material). Does nothing for a material
+	/// that isn't a copy, which others share.
+	/// </summary>
+	internal void ReleaseCopy()
+	{
+		if ( !IsCopy || releaseQueued || native.IsNull ) return;
+
+		releaseQueued = true;
+
+		// Frame end disposes it
+#pragma warning disable CA2000 // Dispose objects before losing scope
+		EngineLoop.DisposeAtFrameEnd( new CopyRelease( this ) );
+#pragma warning restore CA2000
+	}
+
+	sealed class CopyRelease( Material material ) : IDisposable
+	{
+		public void Dispose() => material.Destroy();
 	}
 
 	public void SetPass( int pass )

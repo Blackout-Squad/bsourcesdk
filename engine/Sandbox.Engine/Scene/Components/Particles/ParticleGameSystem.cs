@@ -6,7 +6,14 @@
 [Expose]
 sealed class ParticleGameSystem : GameObjectSystem
 {
+	static readonly ProfileScope CpuPrepare = new( "Particles.PrepareWork" );
+	static readonly ProfileScope CpuSimulate = new( "Particles.SimulateAndWait" );
+	static readonly ProfileScope CpuFinalize = new( "Particles.Finalize" );
+
 	private List<ParticleEffect.ParticleWork> workList = new( 64 );
+
+	// Reused so we don't re-enumerate Scene.GetAll (iterator allocs) three times per frame
+	private readonly List<ParticleEffect> _effects = new();
 
 	public ParticleGameSystem( Scene scene ) : base( scene )
 	{
@@ -17,41 +24,49 @@ sealed class ParticleGameSystem : GameObjectSystem
 	{
 		using var __ = PerformanceStats.Timings.Particles.Scope();
 
-		var particles = Scene.GetAll<ParticleEffect>();
-		if ( particles.Count() == 0 ) return;
+		_effects.Clear();
+		Scene.GetAll( _effects );
+		if ( _effects.Count == 0 ) return;
 
 		var timeDelta = MathX.Clamp( Time.Delta, 0.0f, 1.0f / 30.0f );
 		var realTimeDelta = MathX.Clamp( RealTime.Delta, 0.0f, 1.0f / 30.0f );
 
 		workList.Clear();
 
-		foreach ( var p in particles )
+		using ( CpuPrepare.Start() )
 		{
-			var delta = p.Timing switch
+			foreach ( var p in _effects )
 			{
-				ParticleEffect.TimingMode.GameTime => timeDelta,
-				ParticleEffect.TimingMode.RealTime => realTimeDelta,
-				_ => timeDelta // default to GameTime
-			};
+				var delta = p.Timing switch
+				{
+					ParticleEffect.TimingMode.GameTime => timeDelta,
+					ParticleEffect.TimingMode.RealTime => realTimeDelta,
+					_ => timeDelta // default to GameTime
+				};
 
-			p.TryPreWarm();
-			p.PreStep( delta );
-			p.CollectWork( workList );
+				p.TryPreWarm();
+				p.PreStep( delta );
+				p.CollectWork( workList );
+			}
 		}
 
-		if ( workList.Count > 0 )
-		{
-			System.Threading.Tasks.Parallel.ForEach( workList, ProcessWork );
-		}
+		// Work items are only 16 particles each, so threads claim many at a time: claiming one at a
+		// time spends more on the shared counter than on the particles
+		using ( CpuSimulate.Start() )
+			JobDispatcher.For( workList.Count, this, static ( system, i ) => system.ProcessWork( system.workList[i] ) );
 
-		foreach ( var p in particles )
+		using ( CpuFinalize.Start() )
 		{
-			p.SpawnDeferredParticleCollisionPrefabs();
-			p.ApplyDeferredParticleForces();
-			p.PostStep();
+			foreach ( var p in _effects )
+			{
+				p.SpawnDeferredParticleCollisionPrefabs();
+				p.ApplyDeferredParticleForces();
+				p.PostStep();
+			}
 		}
 
 		workList.Clear();
+		_effects.Clear();
 	}
 
 	/// <summary>

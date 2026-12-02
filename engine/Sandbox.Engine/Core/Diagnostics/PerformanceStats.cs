@@ -88,6 +88,9 @@ public static partial class PerformanceStats
 		frameTimer ??= Stopwatch.StartNew();
 		secondTimer ??= Stopwatch.StartNew();
 
+		// What the managed scene renderer drew last frame, for the frame stats
+		Rendering.ManagedSceneRendering.EndFrame();
+
 		float frameMs = (float)frameTimer.Elapsed.TotalMilliseconds;
 
 		PerformanceStats.FrameTime = frameTimer.Elapsed.TotalSeconds;
@@ -145,15 +148,22 @@ public static partial class PerformanceStats
 
 		_lastSecond = second;
 
-		var ls = new Block();
-		ls.FrameAvg = _history.Average( x => x.FrameAvg );
-		ls.FrameMin = _history.Min( x => x.FrameAvg );
-		ls.FrameMax = _history.Max( x => x.FrameAvg );
-		ls.ByteAlloc = _history.Sum( x => x.ByteAlloc );
-		ls.Gc0 = _history.Sum( x => x.Gc0 );
-		ls.Gc1 = _history.Sum( x => x.Gc1 );
-		ls.Gc2 = _history.Sum( x => x.Gc2 );
-		ls.GcPause = _history.Sum( x => x.GcPause );
+		var ls = new Block { FrameMin = float.MaxValue, FrameMax = float.MinValue };
+		float frameSum = 0;
+
+		foreach ( var b in _history )
+		{
+			frameSum += b.FrameAvg;
+			ls.FrameMin = Math.Min( ls.FrameMin, b.FrameAvg );
+			ls.FrameMax = Math.Max( ls.FrameMax, b.FrameAvg );
+			ls.ByteAlloc += b.ByteAlloc;
+			ls.Gc0 += b.Gc0;
+			ls.Gc1 += b.Gc1;
+			ls.Gc2 += b.Gc2;
+			ls.GcPause += b.GcPause;
+		}
+
+		ls.FrameAvg = frameSum / _history.Count;
 
 		LastSecond = ls;
 
@@ -168,6 +178,7 @@ public static partial class PerformanceStats
 			g_pRenderDevice.GetGpuStatsSummary(),
 			NativeEngine.g_pResourceSystem.GetNumPendingStreamingRequests(),
 			poolUsed, poolLimit, poolNonEvictable );
+		FrameStats._current.AddManaged( Rendering.ManagedSceneRendering.LastFrame );
 
 		return true;
 	}

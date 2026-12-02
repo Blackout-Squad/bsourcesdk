@@ -1,12 +1,57 @@
 using BlowoutTeamSoft.Engine.Render;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Sandbox.Rendering;
 
 public sealed partial class CommandList
 {
-	public unsafe class AttributeAccess
+	RenderAttributes drawAttributes;
+	AttributeAccess drawAttributeAccess;
+
+	/// <summary>Starts a private attribute set for one draw, inheriting the caller's attributes at playback.</summary>
+	internal unsafe AttributeAccess BeginDrawAttributes()
+	{
+		drawAttributes ??= new();
+		drawAttributeAccess ??= new( this, () => drawAttributes );
+		static void Execute( ref Entry entry, CommandList list )
+		{
+			list.drawAttributes.Clear( false );
+			Graphics.Attributes.MergeTo( list.drawAttributes );
+		}
+		AddEntry( &Execute, default );
+		return drawAttributeAccess;
+	}
+
+	internal unsafe void DrawQuad( Rect rect, Material material, Color color, AttributeAccess attributes )
+	{
+		static void Execute( ref Entry entry, CommandList list )
+		{
+			Graphics.DrawQuad( new Rect( entry.Data1.x, entry.Data1.y, entry.Data1.z, entry.Data1.w ),
+				(Material)entry.Object1, new Color( entry.Data2.x, entry.Data2.y, entry.Data2.z, entry.Data2.w ),
+				((AttributeAccess)entry.Object2)._get() );
+		}
+		AddEntry( &Execute, new Entry
+		{
+			Data1 = new Vector4( rect.Left, rect.Top, rect.Width, rect.Height ),
+			Data2 = new Vector4( color.r, color.g, color.b, color.a ),
+			Object1 = material,
+			Object2 = attributes
+		} );
+	}
+
+	internal unsafe void DrawIndexedInstanced( GpuBuffer indices, Material material, int count, AttributeAccess attributes )
+	{
+		static void Execute( ref Entry entry, CommandList list )
+		{
+			Graphics.DrawIndexedInstanced( (GpuBuffer)entry.Object1, (Material)entry.Object2, entry.Count,
+				((AttributeAccess)entry.Object3)._get() );
+		}
+		AddEntry( &Execute, new Entry { Object1 = indices, Object2 = material, Object3 = attributes, Count = count } );
+	}
+
+	public unsafe partial class AttributeAccess
 	{
 		// Writes (Grab*Texture) and the clear (Reset) happen under the owning CommandList's _lock,
 		// so they're already serialized. GetRenderTarget is the only access not already under that
@@ -183,9 +228,9 @@ public sealed partial class CommandList
 			static void Execute( ref Entry entry, CommandList commandList )
 			{
 				var attrAccess = (AttributeAccess)entry.Object4;
-				attrAccess.attributes.SetData( entry.Token, (T)entry.Object2 );
+				attrAccess.attributes.SetData( entry.Token, commandList.ReadPayload<T>( entry ) );
 			}
-			list.AddEntry( &Execute, new Entry { Token = token, Object2 = data, Object4 = this } );
+			list.AddEntry( &Execute, new Entry { Token = token, Object4 = this }, data );
 		}
 
 		/// <summary>
@@ -201,9 +246,9 @@ public sealed partial class CommandList
 						{
 							var attrAccess = (AttributeAccess)entry.Object4;
 
-							var handle = Graphics.SceneLayer.GetColorTarget();
+							var handle = Graphics.GetColorTarget( out var owned );
 							attrAccess.attributes.Set( entry.Token, handle );
-							if ( !handle.IsNull ) handle.DestroyStrongHandle();
+							if ( owned && !handle.IsNull ) handle.DestroyStrongHandle();
 						}
 						list.AddEntry( &Execute, new Entry { Token = token, Object4 = this } );
 					}
@@ -215,9 +260,9 @@ public sealed partial class CommandList
 						{
 							var attrAccess = (AttributeAccess)entry.Object4;
 
-							var handle = Graphics.SceneLayer.GetDepthTarget();
+							var handle = Graphics.GetDepthTarget( out var owned );
 							attrAccess.attributes.Set( entry.Token, handle );
-							if ( !handle.IsNull ) handle.DestroyStrongHandle();
+							if ( owned && !handle.IsNull ) handle.DestroyStrongHandle();
 						}
 						list.AddEntry( &Execute, new Entry { Token = token, Object4 = this } );
 					}
@@ -249,8 +294,9 @@ public sealed partial class CommandList
 					return;
 				}
 
+				// GetTemporary caps the mips a small target asks for, so a mip past the last one binds the last one
 				var attrAccess = (AttributeAccess)entry.Object4;
-				attrAccess.attributes.Set( entry.Token, target.ColorTarget, (int)entry.Data1.x );
+				attrAccess.attributes.Set( entry.Token, target.ColorTarget, Math.Min( (int)entry.Data1.x, target.ColorTarget.Mips - 1 ) );
 			}
 
 			list.AddEntry( &Execute, new Entry { Token = token, Object5 = buffer.Name, Object4 = this, Data1 = new Vector4( mip, 0, 0, 0 ) } );
@@ -349,17 +395,43 @@ public sealed partial class CommandList
 		/// </summary>
 		public RenderTargetHandle GrabFrameTexture( string token, Graphics.DownsampleMethod downsampleMethod, int maxMips = 0 )
 		{
+			return GrabFrameTexture( token, downsampleMethod, maxMips, out _ );
+		}
+
+		/// <summary>
+		/// Takes a copy of the current viewport's color texture, like <see cref="GrabFrameTexture(string, Graphics.DownsampleMethod, int)"/>,
+		/// and outputs the recorded command for <see cref="RaiseGrabFrameTextureMips"/>.
+		/// </summary>
+		internal RenderTargetHandle GrabFrameTexture( string token, Graphics.DownsampleMethod downsampleMethod, int maxMips, out int entry, bool engineOwned = false )
+		{
 			static void Execute( ref Entry entry, CommandList commandList )
 			{
 				var attrAccess = (AttributeAccess)entry.Object2;
-				var temp = Graphics.GrabFrameTexture( (string)entry.Object5, attrAccess.attributes, (Graphics.DownsampleMethod)(int)entry.Data1.x, (int)entry.Data1.y );
+				var temp = Graphics.GrabFrameTexture( (string)entry.Object5, attrAccess.attributes, (Graphics.DownsampleMethod)(int)entry.Data1.x, (int)entry.Data1.y, entry.Data1.z != 0 );
 				commandList.state.renderTargets[(string)entry.Object5] = temp;
 				attrAccess._renderTargets[(string)entry.Object5] = temp;
 			}
 
-			list.AddEntry( &Execute, new Entry { Object5 = token, Object2 = this, Data1 = new Vector4( (int)downsampleMethod, maxMips, 0, 0 ) } );
+			lock ( list._lock )
+			{
+				entry = list._entries.Count;
+				list.AddEntry( &Execute, new Entry { Object5 = token, Object2 = this, Data1 = new Vector4( (int)downsampleMethod, maxMips, engineOwned ? 1 : 0, 0 ) } );
+			}
 
 			return new RenderTargetHandle { Name = token };
+		}
+
+		/// <summary>
+		/// Lets a grab recorded by <see cref="GrabFrameTexture(string, Graphics.DownsampleMethod, int, out int, bool)"/> generate at least
+		/// <paramref name="mips"/> mips, for later draws that sample it more deeply.
+		/// </summary>
+		internal void RaiseGrabFrameTextureMips( int entry, int mips )
+		{
+			lock ( list._lock )
+			{
+				ref var grab = ref CollectionsMarshal.AsSpan( list._entries )[entry];
+				grab.Data1.y = Math.Max( grab.Data1.y, mips );
+			}
 		}
 
 		/// <summary>
@@ -414,8 +486,6 @@ public sealed partial class CommandList
 	/// </summary>
 	public AttributeAccess Attributes { get; private set; }
 
-	[Obsolete( "Frame attributes are deprecated. Use a local Attributes set or pipeline texture slots instead." )]
-	RenderAttributes GetFrameAttributes() => GetLocalAttributes();
 	RenderAttributes GetLocalAttributes() => Graphics.Attributes;
 
 }
@@ -440,23 +510,22 @@ public enum RenderValue
 }
 
 /// <summary>
-/// Stable, pipeline-level bindless texture slots. Full-screen resources produced once per frame
-/// (by AO/SSR procedural layers) and consumed by the rest of the pipeline through a fixed
-/// descriptor binding instead of a per-view render attribute. Slots are reset to index 0 at the
-/// start of each frame, so a slot whose producer is skipped reads as "none" (index 0) - they do
-/// not carry over from the previous frame. Values must match the <c>PipelineTextureSlot</c> enum
-/// in common/classes/Bindless.hlsl.
+/// Bindless texture slots within each view's pipeline texture range. AO/SSR producers publish
+/// into their view's range; consumers use its PipelineTextureOffset to read the same slots.
+/// New ranges start at index 0 ("none"), so skipped producers cannot inherit another view's results.
+/// Values must match the <c>PipelineTextureSlot</c> enum in common/classes/Bindless.hlsl and fit
+/// CSceneSystem's per-view stride.
 /// </summary>
 internal enum PipelineTextureSlot
 {
 	/// <summary>
-	/// Screen-space ambient occlusion. When no AO is produced this frame the slot stays at index 0,
+	/// Screen-space ambient occlusion. When no AO is produced for this view the slot stays at index 0,
 	/// which consumers treat as disabled (no occlusion).
 	/// </summary>
 	AmbientOcclusion = 0,
 
 	/// <summary>
-	/// Dynamic reflections / screen-space reflections. When none is produced this frame the slot stays
+	/// Dynamic reflections / screen-space reflections. When none is produced for this view the slot stays
 	/// at index 0, which consumers treat as disabled (no reflections).
 	/// </summary>
 	Reflections = 1,

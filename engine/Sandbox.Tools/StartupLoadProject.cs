@@ -63,12 +63,17 @@ static class StartupLoadProject
 		}
 
 		//
-		// Add to project list if not already there
+		// Add to project list if not already there, and mark it just-opened so it's top of recent.
+		// Matters when we're launched straight from the taskbar jump list instead of the launcher.
 		//
 		{
 			var projectList = new ProjectList();
-			projectList.TryAddFromFile( path );
+			var entry = projectList.TryAddFromFile( path );
+			if ( entry != null )
+				entry.LastOpened = DateTime.Now;
 			projectList.SaveList();
+
+			TaskbarJumpList.Refresh();
 		}
 
 		//
@@ -95,12 +100,31 @@ static class StartupLoadProject
 		if ( string.IsNullOrEmpty( path ) ) throw new ArgumentException( nameof( path ) );
 		Assert.IsNull( Project.Current );
 
-		// This kinda sucks but better than overcomplicating everything.. make sure to update the steps..
 		CurrentStep = 0;
 		TotalSteps = 16;
 
+		// Content is built once, below; loading a resource before then must not compile it
+		IAssetSystem.SuspendOnDemandCompiles( true );
+		try
+		{
+			return await OpenProjectAndBuildContent( path, ct );
+		}
+		finally
+		{
+			IAssetSystem.SuspendOnDemandCompiles( false );
+		}
+	}
+
+	static async Task<bool> OpenProjectAndBuildContent( string path, CancellationToken ct )
+	{
 		// should never be one existing once we remove all this shit
 		Project project = Project.AddFromFile( path, false );
+		if ( project is null )
+		{
+			Log.Warning( $"Couldn't open project '{path}'." );
+			return false;
+		}
+
 		var parentPackage = project.Config.GetMetaOrDefault<string>( "ParentPackage", null );
 
 		Step( "Initializing filesystem" );
@@ -116,6 +140,10 @@ static class StartupLoadProject
 		Project.Current = project;
 		Project.Current.LastOpened = DateTime.Now;
 		project.Active = true;
+
+		// defer this until after we've loaded the project, so if we're opening a mount addon we don't do it twice
+		Sandbox.Mounting.Directory.LoadSources();
+		await EditorUtility.Projects.WaitForCompiles();
 
 		Step( "Initializing asset system" );
 		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Init AssetSystem" ) )
@@ -139,11 +167,10 @@ static class StartupLoadProject
 		{
 			await PackageManager.InstallProjects( Project.All.Where( x => x.IsBuiltIn ).ToArray() );
 		}
-
 		//
 		// Load the dlls etc from our parent package
 		//
-		if ( project.Config.Type == "addon" && !string.IsNullOrWhiteSpace( parentPackage ) )
+		if ( project.Config.Type is ("addon" or "mount") && !string.IsNullOrWhiteSpace( parentPackage ) )
 		{
 			Step( $"Loading parent package ({parentPackage})" );
 			using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: ParentPackage" ) )
@@ -160,11 +187,11 @@ static class StartupLoadProject
 		{
 			await Project.SyncWithPackageManager();
 		}
-
-		// This double Load shit is stupid, creates the compilers properly now that we've installed any dependant packages
-		project.Load();
-
-		ExportSettings( project );
+		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Reload Project" ) )
+		{
+			project.Load();
+			ExportSettings( project );
+		}
 
 		Step( "Generating solution" );
 		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Generate Solution" ) )
@@ -181,7 +208,13 @@ static class StartupLoadProject
 		// Compiles and waits for the project in a bullshit way - this already starts happening way sooner
 		Step( "Compiling projects" );
 
-		if ( await EditorUtility.Projects.Updated( project ) == false )
+		bool projectUpdated;
+		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Check Compiled Projects" ) )
+		{
+			projectUpdated = await EditorUtility.Projects.Updated( project );
+		}
+
+		if ( projectUpdated == false )
 		{
 			using var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Compile" );
 			// load failed, present the user with the information
@@ -193,7 +226,7 @@ static class StartupLoadProject
 			await EditorUtility.Projects.WaitForCompiles();
 		}
 
-		if ( project.Config.Type == "addon" && !string.IsNullOrWhiteSpace( parentPackage ) )
+		if ( project.Config.Type is ("addon" or "mount") && !string.IsNullOrWhiteSpace( parentPackage ) )
 		{
 			Step( "Loading addon" );
 			using var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Load Addon" );
@@ -204,14 +237,21 @@ static class StartupLoadProject
 
 			Log.Info( $"AssetSystem.InstallAsync" );
 			// Install into asset system so we can use prefabs, gameresources, etc.
-			await AssetSystem.InstallAsync( parentPackage, false );
+			try
+			{
+				await AssetSystem.InstallAsync( parentPackage, false );
+			}
+			catch ( AggregateException ex )
+			{
+				// The game is already loaded. Missing editor assets should not prevent opening the project.
+				Log.Error( ex, $"Failed to install editor assets for {parentPackage}. Some assets may be unavailable." );
+			}
 
 			Log.Info( $"MountAsync" );
-			// Mount our current project, and load the source!
-			await project.Package.MountAsync( true );
+			await project.Package.MountAsync();
 
 			// Mount our current project into the filesystem and make sure to load all assets
-			FileSystem.Mounted.CreateAndMount( project.GetAssetsPath() );
+			FileSystem.Mounted.Mount( project.AssetsFileSystem );
 			await ResourceLoader.LoadAllGameResourceAsync( FileSystem.Mounted, ct, true );
 		}
 		else
@@ -223,7 +263,14 @@ static class StartupLoadProject
 			if ( Sandbox.Application.IsUnitTest )
 				return true;
 
-			await GameInstanceDll.Current.LoadGamePackageAsync( project.Package.FullIdent, GameLoadingFlags.Host | GameLoadingFlags.Reload, ct );
+			var gameIdent = project.Package.FullIdent;
+			if ( project.Config.Type == "map" && !string.IsNullOrWhiteSpace( parentPackage ) )
+			{
+				LaunchArguments.Map = project.Package.FullIdent;
+				gameIdent = parentPackage;
+			}
+
+			await GameInstanceDll.Current.LoadGamePackageAsync( gameIdent, GameLoadingFlags.Host | GameLoadingFlags.Reload, ct );
 		}
 
 
@@ -247,7 +294,7 @@ static class StartupLoadProject
 		// Import custom asset type files from content directories (including mounted ones)
 		//
 		Step( "Importing custom assets" );
-		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Register CustomAssetTypes" ) )
+		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Import CustomAssetTypes" ) )
 		{
 			AssetType.ImportCustomTypeFiles();
 		}
@@ -259,14 +306,8 @@ static class StartupLoadProject
 			await RefreshCloudAssets( ct );
 		}
 
-		// Ticking the asset system resolves any pendeing types and dependencies,
-		// establishing parent links for transient child assets (e.g. vtex generated by a GameResource)
-		// after that we can finally prune orphans.
-		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: PruneOrphans" ) )
-		{
-			AssetSystem.Tick();
-			AssetSystem.DeleteOrphans();
-		}
+		// Ticking the asset system resolves any pendeing types and dependencies
+		AssetSystem.Tick();
 
 		// Go through and compile all assets
 		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: CompileAllAssets" ) )
@@ -275,9 +316,20 @@ static class StartupLoadProject
 			await CompileAllShaders();
 
 			Step( "Compiling assets" );
-			CompileAllAssets();
+			await EditorContentBuild.Startup( project );
 
 			FileWatch.Tick();
+		}
+
+		// Transient children the build published have parent links by now, so only files nothing owns are pruned
+		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: PruneOrphans" ) )
+		{
+			AssetSystem.Tick();
+			AssetSystem.DeleteOrphans();
+		}
+
+		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: LoadWorkingSets" ) )
+		{
 
 			// do we even need this anymore?
 			IAssetSystem.LoadWorkingSetsAndTags();
@@ -288,27 +340,28 @@ static class StartupLoadProject
 
 	static void UpdateProjectFilesystem( Project project )
 	{
-		var assetsPath = project.GetAssetsPath();
-		if ( !System.IO.Directory.Exists( assetsPath ) )
+		if ( !project.HasAssetsPath() )
 			return;
 
 		NativeEngine.FullFileSystem.AddProjectPath( project.Config.FullIdent, project.GetAssetsPath() );
 
 		var cloudFolder = System.IO.Path.Combine( project.GetRootPath(), ".sbox", "cloud" );
-		NativeEngine.FullFileSystem.AddCloudPath( "mod_cloud", cloudFolder );
-
 		var transientFolder = System.IO.Path.Combine( project.GetRootPath(), ".sbox", "transient" );
-		NativeEngine.FullFileSystem.AddCloudPath( "mod_transient", transientFolder );
-
-		//
-		// The engine ships a bunch of transient files, like image generations from the addon base, and
-		// cloud assets that the menu scene uses. Mount them last, but no need in the menu project.
-		//
-		if ( project.Config.Ident != "menu" )
+		var buildClouds = EditorContentBuild.BuildCloudPaths( project ).Reverse().ToArray();
+		if ( buildClouds.Length > 0 )
 		{
-			var engineTransient = EngineFileSystem.Root.GetFullPath( "addons/menu/transients" );
-			NativeEngine.FullFileSystem.AddCloudPath( "mod_engtrans", engineTransient );
+			// The compiler runs in this process. Search the same caches as the build graph
+			// ahead of the editor's asset-browser cache, which may have been mounted already.
+			foreach ( var group in new[] { "GAME", "CONTENT" } )
+			{
+				NativeEngine.EngineGlue.RemoveSearchPath( cloudFolder, group );
+				NativeEngine.EngineGlue.RemoveSearchPath( transientFolder, group );
+				foreach ( var path in buildClouds )
+					NativeEngine.EngineGlue.AddSearchPath( path, group, head: false );
+			}
 		}
+		NativeEngine.FullFileSystem.AddCloudPath( "mod_cloud", cloudFolder );
+		NativeEngine.FullFileSystem.AddCloudPath( "mod_transient", transientFolder );
 
 		Editor.FileSystem.RebuildContentPath();
 
@@ -327,7 +380,14 @@ static class StartupLoadProject
 		var projectDir = Path.GetFullPath( Project.Current.RootDirectory.FullName );
 
 		var sw = Stopwatch.StartNew();
-		var gr = AssetSystem.All.Where( x => x.AssetType == AssetType.Shader && x.HasSourceFile && Path.GetFullPath( x.AbsoluteSourcePath ).StartsWith( projectDir, StringComparison.OrdinalIgnoreCase ) ).ToArray();
+
+		// Ask for the source path now rather than using AbsoluteSourcePath, which is cached from the asset's last update
+		// and is still empty if its .shader turned up after that - HasSourceFile is live, so the two can disagree
+		var gr = AssetSystem.All
+			.Where( x => x.AssetType == AssetType.Shader && x.HasSourceFile )
+			.Select( x => (Asset: x, SourcePath: x.GetSourceFile( true )) )
+			.Where( x => !string.IsNullOrEmpty( x.SourcePath ) && Path.GetFullPath( x.SourcePath ).StartsWith( projectDir, StringComparison.OrdinalIgnoreCase ) )
+			.ToArray();
 		if ( gr.Length == 0 ) return;
 
 		var options = new ShaderCompileOptions();
@@ -336,39 +396,25 @@ static class StartupLoadProject
 		options.ConsoleOutput = false;
 
 		FastTimer timer = FastTimer.StartNew();
+		using var includeCache = Sandbox.Engine.Shaders.ShaderCompile.BeginIncludeCache( batch: true );
 		for ( int i = 0; i < gr.Length; i++ )
 		{
-			EditorSplashScreen.SetMessage( $"Compiling shader {i + 1}/{gr.Length} {gr[i].RelativePath}" );
+			var (asset, sourcePath) = gr[i];
+
+			EditorSplashScreen.SetMessage( $"Compiling shader {i + 1}/{gr.Length} {asset.RelativePath}" );
 			StepProgress( (float)i / gr.Length );
 
-			await ShaderCompile.Compile( gr[i].AbsolutePath, gr[i].RelativePath, options, default );
+			var result = await ShaderCompile.Compile( sourcePath, asset.RelativePath, options, default );
+			if ( result.Success && !result.Skipped )
+			{
+				// Resident shaders may still have combo offsets from before the compiled file was rewritten.
+				// Reload them before any further asset loading can use those offsets against the new file.
+				ConsoleSystem.Run( $"mat_reloadshaders \"{asset.RelativePath}\"" );
+			}
 		}
 		if ( sw.Elapsed.TotalSeconds > 2 )
 		{
 			Log.Info( $"Compiling shaders took {sw.Elapsed.TotalSeconds:0.000}s" );
-		}
-	}
-
-	static void CompileAllAssets()
-	{
-		var sw = Stopwatch.StartNew();
-		var gr = AssetSystem.All.Where( x => !x.IsTrivialChild && x.CanRecompile && !x.IsCompiledAndUpToDate ).ToArray();
-		if ( gr.Length == 0 ) return;
-
-		FastTimer timer = FastTimer.StartNew();
-
-		for ( int i = 0; i < gr.Length; i++ )
-		{
-			EditorSplashScreen.SetMessage( $"Compiling asset {i + 1}/{gr.Length} {gr[i].Path}" );
-			StepProgress( (float)i / gr.Length );
-
-			IToolsDll.Current?.Spin();
-			gr[i].Compile( false );
-		}
-
-		if ( sw.Elapsed.TotalSeconds > 2 )
-		{
-			Log.Info( $"Compiling assets took {sw.Elapsed.TotalSeconds:0.000}s" );
 		}
 	}
 
@@ -392,7 +438,7 @@ static class StartupLoadProject
 		foreach ( var ident in packagesToDownload )
 		{
 			// normalise into org.ident, without version, so we can easily check below
-			if ( Package.TryParseIdent( ident, out var p ) )
+			if ( Package.TryParseIdentParts( ident, out var p ) )
 				required.Add( Package.FormatIdent( p.org, p.package ) );
 		}
 
@@ -412,6 +458,9 @@ static class StartupLoadProject
 
 	private static void ExportSettings( Project project )
 	{
+		if ( project.Config.Type != "game" )
+			return;
+
 		if ( !FileSystem.ProjectSettings.FileExists( "/Input.config" ) )
 		{
 			if ( !project.Config.TryGetMeta<InputSettings>( "InputSettings", out var meta ) )

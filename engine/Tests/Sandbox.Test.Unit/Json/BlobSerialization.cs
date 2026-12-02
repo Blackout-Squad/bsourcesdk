@@ -45,6 +45,23 @@ public class TestBlob : BlobData
 public class BlobSerializationTest
 {
 	[TestMethod]
+	public void DetachedBlobPackingKeepsCapturedData()
+	{
+		var blob = new TestBlob { IntValue = 42, StringValue = "Captured" };
+		byte[] expected;
+		BlobDataSerializer.CapturedBlob[] detached;
+		using ( var context = BlobDataSerializer.Capture() )
+		{
+			BlobDataSerializer.RegisterBlob( blob );
+			expected = context.ToByteArray();
+			detached = context.Detach();
+		}
+		blob.IntValue = 99;
+		var actual = System.Threading.Tasks.Task.Run( () => BlobDataSerializer.PackBlobs( detached ) ).GetAwaiter().GetResult();
+		CollectionAssert.AreEqual( expected, actual );
+	}
+
+	[TestMethod]
 	public void BlobSerializeToNode()
 	{
 		var blob = new TestBlob
@@ -262,6 +279,192 @@ public class BlobSerializationTest
 
 		File.Delete( testFilePath );
 		File.Delete( testFilePath + "_d" );
+	}
+
+	[TestMethod]
+	public void InlineBlobRoundTrip()
+	{
+		var blob = new TestBlob
+		{
+			IntValue = 123,
+			StringValue = "Inline Data",
+			Positions = new List<Vector3>
+			{
+				new Vector3( 10, 20, 30 ),
+				new Vector3( 40, 50, 60 )
+			}
+		};
+
+		JsonNode node;
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			node = Json.ToNode( blob );
+			blobs.SaveTo( node );
+		}
+
+		Assert.IsNotNull( node["__blobdata"] );
+
+		TestBlob result;
+		using ( var blobs = BlobDataSerializer.LoadFrom( node ) )
+		{
+			result = Json.FromNode( node, typeof( TestBlob ) ) as TestBlob;
+		}
+
+		Assert.IsNotNull( result );
+		Assert.AreEqual( blob.IntValue, result.IntValue );
+		Assert.AreEqual( blob.StringValue, result.StringValue );
+		Assert.IsTrue( blob.Positions.SequenceEqual( result.Positions ) );
+	}
+
+	[TestMethod]
+	public void InlineBlobProperty()
+	{
+		var container = new ContainerWithBlob
+		{
+			Name = "Inline Container",
+			RegularValue = 777,
+			BlobData = new TestBlob { IntValue = 456, StringValue = "Data in blob" }
+		};
+
+		JsonNode node;
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			node = Json.ToNode( container );
+			blobs.SaveTo( node );
+		}
+
+		ContainerWithBlob result;
+		using ( var blobs = BlobDataSerializer.LoadFrom( node ) )
+		{
+			result = Json.FromNode( node, typeof( ContainerWithBlob ) ) as ContainerWithBlob;
+		}
+
+		Assert.IsNotNull( result );
+		Assert.AreEqual( "Inline Container", result.Name );
+		Assert.AreEqual( 777, result.RegularValue );
+		Assert.IsNotNull( result.BlobData );
+		Assert.AreEqual( 456, result.BlobData.IntValue );
+		Assert.AreEqual( "Data in blob", result.BlobData.StringValue );
+	}
+
+	[TestMethod]
+	public void SaveToNodeWithNoBlobs()
+	{
+		var node = new JsonObject { ["Name"] = "Nothing here" };
+
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			Assert.IsFalse( blobs.SaveTo( node ) );
+		}
+
+		Assert.IsFalse( node.ContainsKey( "__blobdata" ) );
+	}
+
+	[TestMethod]
+	public void LoadFromNodeWithNoBlobs()
+	{
+		var node = new JsonObject { ["$blob"] = Guid.NewGuid().ToString() };
+
+		TestBlob result;
+		using ( var blobs = BlobDataSerializer.LoadFrom( node ) )
+		{
+			result = Json.FromNode( node, typeof( TestBlob ) ) as TestBlob;
+		}
+
+		Assert.IsNull( result );
+	}
+
+	[TestMethod]
+	public void ContextLoadFromMergesSeparatelyCapturedBlobs()
+	{
+		var blob1 = new TestBlob { IntValue = 1, StringValue = "First" };
+		var blob2 = new TestBlob { IntValue = 2, StringValue = "Second" };
+
+		// Capture each blob in its own context, like per-object undo snapshots do
+		JsonNode node1, node2;
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			node1 = Json.ToNode( blob1 );
+			blobs.SaveTo( node1 );
+		}
+
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			node2 = Json.ToNode( blob2 );
+			blobs.SaveTo( node2 );
+		}
+
+		// Merge both into one shared context - both must be readable
+		using ( var blobs = BlobDataSerializer.LoadFromMemory( default ) )
+		{
+			blobs.LoadFrom( node1 );
+			blobs.LoadFrom( node2 );
+
+			var result1 = Json.FromNode( node1, typeof( TestBlob ) ) as TestBlob;
+			var result2 = Json.FromNode( node2, typeof( TestBlob ) ) as TestBlob;
+
+			Assert.AreEqual( "First", result1?.StringValue );
+			Assert.AreEqual( "Second", result2?.StringValue );
+		}
+	}
+
+	[TestMethod]
+	public void ContextLoadFromToleratesMissingData()
+	{
+		using var blobs = BlobDataSerializer.LoadFromMemory( default );
+
+		blobs.LoadFrom( null );
+		blobs.LoadFrom( new JsonObject { ["Name"] = "no blob data here" } );
+	}
+
+	[TestMethod]
+	public void UnchangedContentSerializesIdentically()
+	{
+		// Two separate instances with identical content, captured in separate contexts -
+		// like re-saving an unchanged scene. Ids are derived from content, so the json
+		// and the blob payload must come out byte-identical, or every save dirties the file.
+		static TestBlob MakeBlob() => new()
+		{
+			IntValue = 42,
+			StringValue = "Stable",
+			Positions = new List<Vector3> { new Vector3( 1, 2, 3 ) }
+		};
+
+		JsonNode node1, node2;
+		byte[] data1, data2;
+
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			node1 = Json.ToNode( MakeBlob() );
+			data1 = blobs.ToByteArray();
+		}
+
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			node2 = Json.ToNode( MakeBlob() );
+			data2 = blobs.ToByteArray();
+		}
+
+		Assert.AreEqual( node1.ToJsonString(), node2.ToJsonString(), "Identical blob content must produce an identical $blob reference" );
+		CollectionAssert.AreEqual( data1, data2, "Identical blob content must produce identical blob file bytes" );
+	}
+
+	[TestMethod]
+	public void ChangedContentGetsNewBlobId()
+	{
+		JsonNode node1, node2;
+
+		using ( var blobs = BlobDataSerializer.Capture() )
+		{
+			node1 = Json.ToNode( new TestBlob { IntValue = 1 } );
+			node2 = Json.ToNode( new TestBlob { IntValue = 2 } );
+
+			// both blobs must stay readable in the capture context
+			Assert.AreEqual( 1, (Json.FromNode( node1, typeof( TestBlob ) ) as TestBlob)?.IntValue );
+			Assert.AreEqual( 2, (Json.FromNode( node2, typeof( TestBlob ) ) as TestBlob)?.IntValue );
+		}
+
+		Assert.AreNotEqual( node1.ToJsonString(), node2.ToJsonString(), "Different blob content must produce different $blob references" );
 	}
 }
 

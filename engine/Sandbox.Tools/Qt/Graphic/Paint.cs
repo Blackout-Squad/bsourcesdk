@@ -1,6 +1,7 @@
 ﻿using Sandbox.UI;
 using Sandbox.Utility;
 using System;
+using System.Runtime.InteropServices;
 
 namespace Editor
 {
@@ -180,47 +181,50 @@ namespace Editor
 			DrawRect( new Rect( position - scale * 0.5f, scale ) );
 		}
 
-		static List<Vector3> pointBuffer = new();
-
-		public unsafe static void DrawPolygon( IEnumerable<Vector2> points )
+		private static ReadOnlySpan<Vector2> AsPointSpan( IEnumerable<Vector2> points )
 		{
-			pointBuffer.Clear();
-			pointBuffer.AddRange( points.Select( x => (Vector3)x ) );
-
-			var a = pointBuffer.ToArray();
-			fixed ( Vector3* ptr = a )
+			return points switch
 			{
-				Current.DrawPoly( ptr, points.Count() );
-			}
+				Vector2[] array => array,
+				List<Vector2> list => CollectionsMarshal.AsSpan( list ),
+				_ => points.ToArray()
+			};
 		}
 
-		public unsafe static void DrawLine( IEnumerable<Vector2> points )
-		{
-			pointBuffer.Clear();
-			pointBuffer.AddRange( points.Select( x => (Vector3)x ) );
+		/// <inheritdoc cref="DrawPolygon(ReadOnlySpan{Vector2})"/>
+		public static void DrawPolygon( IEnumerable<Vector2> points ) => DrawPolygon( AsPointSpan( points ) );
 
-			var a = pointBuffer.ToArray();
-			fixed ( Vector3* ptr = a )
-			{
-				Current.DrawPolyLine( ptr, points.Count() );
-			}
+		/// <summary>
+		/// Draw a closed polygon through the supplied points.
+		/// </summary>
+		public static void DrawPolygon( ReadOnlySpan<Vector2> points )
+		{
+			Current.drawPolygon( points );
 		}
 
-		public unsafe static void DrawPoints( IEnumerable<Vector2> points )
-		{
-			pointBuffer.Clear();
-			pointBuffer.AddRange( points.Select( x => (Vector3)x ) );
+		/// <inheritdoc cref="DrawPolygon(ReadOnlySpan{Vector2})"/>
+		public static void DrawPolygon( params Vector2[] points ) => DrawPolygon( AsPointSpan( points ) );
 
-			var a = pointBuffer.ToArray();
-			fixed ( Vector3* ptr = a )
-			{
-				Current.DrawPoints( ptr, points.Count() );
-			}
+		/// <inheritdoc cref="DrawLine(ReadOnlySpan{Vector2})"/>
+		public static void DrawLine( IEnumerable<Vector2> points ) => DrawLine( AsPointSpan( points ) );
+
+		/// <summary>
+		/// Draw connected line segments through the supplied points.
+		/// </summary>
+		public static void DrawLine( ReadOnlySpan<Vector2> points )
+		{
+			Current.drawPolyline( points );
 		}
 
-		public static void DrawPolygon( params Vector2[] points )
+		/// <inheritdoc cref="DrawPoints(ReadOnlySpan{Vector2})"/>
+		public static void DrawPoints( IEnumerable<Vector2> points ) => DrawPoints( AsPointSpan( points ) );
+
+		/// <summary>
+		/// Draw each supplied point.
+		/// </summary>
+		public static void DrawPoints( ReadOnlySpan<Vector2> points )
 		{
-			DrawPolygon( points.AsEnumerable() );
+			Current.drawPoints( points );
 		}
 
 		public static void DrawArrow( Vector2 p1, Vector2 p2, float width )
@@ -472,28 +476,15 @@ namespace Editor
 			if ( Images.TryGetValue( filename, out var pixmap ) )
 				return pixmap;
 
-			if ( filename.StartsWith( "https://" ) || filename.StartsWith( "http://" ) )
+			var isWorkshopPreview = filename.StartsWith( "workshop://", StringComparison.Ordinal );
+			if ( isWorkshopPreview || filename.StartsWith( "https://" ) || filename.StartsWith( "http://" ) )
 			{
-				var t = DownloadToPixmap( filename );
-				if ( t.IsCompletedSuccessfully )
-				{
-					pixmap = t.Result;
-				}
-				else
-				{
-					pixmap = new Pixmap( 1, 1 );
-					pixmap.Clear( Color.Transparent );
-				}
-
-				Images[filename] = pixmap;
-			}
-			else
-			{
-				pixmap = Pixmap.FromFile( filename );
-				Images[filename] = pixmap;
+				var load = LoadRemotePixmap( filename, isWorkshopPreview );
+				pixmap = load.IsCompletedSuccessfully ? load.Result : null;
+				return Images[filename] = pixmap ?? new Pixmap( 1, 1 );
 			}
 
-			return pixmap;
+			return Images[filename] = Pixmap.FromFile( filename );
 		}
 
 		public static Pixmap LoadImage( string filename, int x, int y )
@@ -515,21 +506,27 @@ namespace Editor
 			return pixmap;
 		}
 
-		static async ValueTask<Pixmap> DownloadToPixmap( string filename )
+		static async ValueTask<Pixmap> LoadRemotePixmap( string filename, bool isWorkshopPreview )
 		{
-			var crcName = Sandbox.Utility.Crc64.FromString( filename.ToLower() ).ToString( "x" );
-			var targetPath = FileSystem.WebCache.GetFullPath( "/" ) + $"/{crcName}";
-
-			if ( !FileSystem.WebCache.FileExists( $"/{crcName}" ) )
+			Pixmap pixmap;
+			if ( isWorkshopPreview )
 			{
-				await EditorUtility.DownloadAsync( filename, targetPath, default );
+				pixmap = Pixmap.FromTexture( await Texture.LoadAsync( filename ) );
+			}
+			else
+			{
+				var crcName = Sandbox.Utility.Crc64.FromString( filename.ToLower() ).ToString( "x" );
+				var targetPath = FileSystem.WebCache.GetFullPath( "/" ) + $"/{crcName}";
+				if ( !FileSystem.WebCache.FileExists( $"/{crcName}" ) )
+					await EditorUtility.DownloadAsync( filename, targetPath, default );
 
-				// We downloaded an image successfully, lets redraw the window next frame so it gets drawn
-				EditorUtility.RedrawActiveWindow();
+				pixmap = Pixmap.FromFile( targetPath );
 			}
 
-			var pixmap = Pixmap.FromFile( targetPath );
+			if ( pixmap is null ) return null;
+
 			Images[filename] = pixmap;
+			EditorUtility.RedrawActiveWindow();
 			return pixmap;
 		}
 
@@ -566,14 +563,11 @@ namespace Editor
 		}
 
 
-		internal static IDisposable Start( QPainter e, StateFlag flags = StateFlag.None, float scale = 1.0f )
+		internal static PaintScope Start( QPainter e, StateFlag flags = StateFlag.None, float scale = 1.0f )
 		{
 			ThreadSafe.AssertIsMainThread();
 
-			var oldPtr = _painter;
-			var oldstate = state;
-			var oldPen = _pen;
-			var oldDpiScale = _dpiScale;
+			var scope = new PaintScope( _painter, state, _pen, _dpiScale );
 
 			_painter = e;
 			state = flags;
@@ -582,7 +576,28 @@ namespace Editor
 
 			fontInfo.Reset();
 
-			return DisposeAction.Create( () =>
+			return scope;
+		}
+
+		/// <summary>
+		/// Restores the paint state from before <see cref="Start"/>, without allocating.
+		/// </summary>
+		internal readonly struct PaintScope : IDisposable
+		{
+			readonly QPainter oldPtr;
+			readonly StateFlag oldstate;
+			readonly Color oldPen;
+			readonly float oldDpiScale;
+
+			internal PaintScope( QPainter painter, StateFlag state, Color pen, float dpiScale )
+			{
+				oldPtr = painter;
+				oldstate = state;
+				oldPen = pen;
+				oldDpiScale = dpiScale;
+			}
+
+			public void Dispose()
 			{
 				ThreadSafe.AssertIsMainThread();
 
@@ -590,7 +605,7 @@ namespace Editor
 				state = oldstate;
 				_pen = oldPen;
 				_dpiScale = oldDpiScale;
-			} );
+			}
 		}
 
 		public static Rect DrawIcon( Rect rect, string iconName, float pixelHeight, TextFlag alignment = TextFlag.Center )
@@ -611,7 +626,7 @@ namespace Editor
 
 			try
 			{
-				Paint.SetFont( "Material Icons", pixelHeight, 400, sizeInPixels: true );
+				Paint.SetFont( "Material Symbols Outlined", pixelHeight, 400, sizeInPixels: true );
 				return Paint.DrawText( rect, iconName?.ToLower(), alignment );
 			}
 			finally

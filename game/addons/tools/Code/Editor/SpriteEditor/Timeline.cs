@@ -90,7 +90,7 @@ public class Timeline : Widget
 		bannerLayout.AddStretchCell();
 
 		var text = bannerLayout.Add( new Label( "search" ) );
-		text.SetStyles( "font-family: Material Icons;" );
+		text.SetStyles( "font-family: Material Symbols Outlined;" );
 		text.HorizontalSizeMode = SizeMode.CanShrink;
 		bannerLayout.AddSpacingCell( 4 );
 		FrameSizeSlider = new FloatSlider( this );
@@ -118,7 +118,7 @@ public class Timeline : Widget
 
 		Layout.Add( ScrollArea );
 
-		SetSizeMode( SizeMode.Default, SizeMode.CanShrink );
+		SetSizeMode( SizeMode.Default, SizeMode.Flexible );
 
 		UpdateFrameList();
 		UpdatePlayButton();
@@ -177,6 +177,29 @@ public class Timeline : Widget
 		CurrentFrameControl.Range = new Vector2( 0, SpriteEditor.SelectedAnimation.Frames.Count - 1 );
 		CurrentFrameControl.RangeClamped = true;
 		CurrentFrameControl.HasRange = true;
+	}
+
+	/// <summary>
+	/// Finds the frame index closest to a given screen X position.
+	/// </summary>
+	public int FrameIndexFromScreenX( float screenX )
+	{
+		int bestIndex = 0;
+		float bestDist = float.MaxValue;
+
+		for ( int i = 0; i < FrameButtons.Count; i++ )
+		{
+			var btn = FrameButtons[i];
+			var centerX = btn.ScreenPosition.x + btn.Width / 2f;
+			var dist = MathF.Abs( screenX - centerX );
+			if ( dist < bestDist )
+			{
+				bestDist = dist;
+				bestIndex = i;
+			}
+		}
+
+		return bestIndex;
 	}
 
 	protected override void OnContextMenu( ContextMenuEvent e )

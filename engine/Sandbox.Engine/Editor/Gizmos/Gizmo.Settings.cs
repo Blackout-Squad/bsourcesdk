@@ -1,10 +1,15 @@
-﻿using System.Text.Json.Serialization;
+using System.Text.Json.Serialization;
 
 namespace Sandbox;
 
 public static partial class Gizmo
 {
 	public static SceneSettings Settings => Active?.Settings;
+
+	/// <summary>
+	/// Bumped when gizmo type enable/disable settings change, so cached handles know to rebuild.
+	/// </summary>
+	internal static int GizmoTypeGeneration { get; private set; }
 
 	[Expose]
 	public enum GridAxis
@@ -103,7 +108,7 @@ public static partial class Gizmo
 		/// <summary>
 		/// Check if a gizmo type is enabled
 		/// </summary>
-		public bool IsGizmoEnabled( Type type ) => type is not null && !DisabledGizmos.GetValueOrDefault( type.FullName );
+		public bool IsGizmoEnabled( Type type ) => type is not null && (DisabledGizmos.Count == 0 || !DisabledGizmos.GetValueOrDefault( type.FullName ));
 
 		/// <summary>
 		/// Set the enabled state of a gizmo type
@@ -113,6 +118,7 @@ public static partial class Gizmo
 			if ( type is null ) return;
 
 			DisabledGizmos[type.FullName] = !enabled;
+			GizmoTypeGeneration++;
 		}
 
 		/// <summary>
@@ -121,6 +127,7 @@ public static partial class Gizmo
 		public void ClearEnabledGizmos()
 		{
 			DisabledGizmos.Clear();
+			GizmoTypeGeneration++;
 		}
 	}
 }

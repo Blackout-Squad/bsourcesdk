@@ -1,6 +1,8 @@
 ﻿using BlowoutTeamSoft.Engine.Interfaces.Assets;
 using NativeEngine;
 using Sandbox.Engine;
+using System.Collections.Concurrent;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -8,17 +10,21 @@ using static Sandbox.ResourceLibrary;
 
 namespace Sandbox;
 
-public class ResourceSystem
+public partial class ResourceSystem
 {
-	// Index of Json based, GameResources PrefabFile, DecalDefintions etc.
-	private Dictionary<int, IBlowoutEngineAsset> ResourceIndex { get; } = new();
+	// Strong references to managed file resources, including uncompiled assets.
+	private Dictionary<int, Resource> ResourceIndex { get; } = new();
+
+	// GetAll<T> walks every indexed resource, and games call it every frame: keep each type's answer until the index changes
+	int _indexVersion;
+	readonly ConcurrentDictionary<Type, (int Version, object Items)> _allByType = new();
+	private Dictionary<ulong, Resource> ResourceIndexLong { get; } = new();
+	private Dictionary<Guid, Resource> GuidIndex { get; } = new();
 
 	// Weak references to native resources (Model, Material, Texture, Shader, etc.) — GC-friendly.
-	private Dictionary<int, WeakReference<IBlowoutEngineAsset>> WeakIndex { get; } = new();
-
-	private Dictionary<ulong, IBlowoutEngineAsset> ResourceIndexLong { get; } = new();
-
-	private Dictionary<ulong, WeakReference<IBlowoutEngineAsset>> WeakIndexLong { get; } = new();
+	private Dictionary<int, WeakReference<Resource>> WeakIndex { get; } = new();
+	private Dictionary<ulong, WeakReference<Resource>> WeakIndexLong { get; } = new();
+	private Dictionary<Guid, WeakReference<Resource>> WeakGuidIndex { get; } = new();
 
 	/// Maps ResourceIdLong → path for all resources that exist on disk.
 	/// Populated at startup without loading anything; used as on-demand load fallback during
@@ -33,12 +39,32 @@ public class ResourceSystem
 		PathIndex[path.FastHash64()] = path;
 	}
 
-	internal void Register( IBlowoutEngineAsset resource )
+	internal void Register( Resource resource )
 	{
+		ThreadSafe.AssertIsMainThread();
+
+		if ( !string.IsNullOrEmpty( resource.ResourcePath ) )
+		{
 #pragma warning disable CS0618 // Type or member is obsolete
-		ResourceIndex[resource.ShortAssetId] = resource;
+			ResourceIndex[resource.ResourceId] = resource;
 #pragma warning restore CS0618 // Type or member is obsolete
-		ResourceIndexLong[resource.AssetId] = resource;
+			ResourceIndexLong[resource.ResourceIdLong] = resource;
+			_indexVersion++;
+		}
+
+		if ( resource.Guid != Guid.Empty )
+		{
+			if ( GuidIndex.TryGetValue( resource.Guid, out var existing )
+			&& !ReferenceEquals( existing, resource )
+			&& resource.ResourceIdLong != existing.ResourceIdLong // Asset.SaveToDisk recreates?
+			&& !existing.IsError )
+			{
+				Log.Warning( $"GUID not unique! Assigning temp new GUID to: {resource.ResourcePath}" );
+				resource.Guid = Guid.NewGuid();
+			}
+
+			GuidIndex[resource.Guid] = resource;
+		}
 
 		if ( resource is GameResource gameResource && !gameResource.IsPromise )
 		{
@@ -49,39 +75,160 @@ public class ResourceSystem
 	/// <summary>
 	/// Register a resource with a weak reference, allowing GC to collect it when no longer in use.
 	/// </summary>
-	internal void RegisterWeak( IBlowoutEngineAsset resource )
+	internal void RegisterWeak( Resource resource )
 	{
+		if ( !string.IsNullOrEmpty( resource.ResourcePath ) )
+		{
 #pragma warning disable CS0618 // Type or member is obsolete
-		WeakIndex[resource.ShortAssetId] = new WeakReference<IBlowoutEngineAsset>( resource );
+			WeakIndex[resource.ResourceId] = new WeakReference<Resource>( resource );
 #pragma warning restore CS0618 // Type or member is obsolete
-		WeakIndexLong[resource.AssetId] = new WeakReference<IBlowoutEngineAsset>( resource );
+			WeakIndexLong[resource.ResourceIdLong] = new WeakReference<Resource>( resource );
+		}
+
+		if ( resource.Guid != Guid.Empty )
+		{
+			WeakGuidIndex[resource.Guid] = new WeakReference<Resource>( resource );
+		}
 	}
 
-	internal void Unregister( IBlowoutEngineAsset resource )
+	internal void Unregister( Resource resource )
 	{
-		// This isn't thread safe
 		ThreadSafe.AssertIsMainThread();
 
-		// Make sure we're unregistering the currently indexed resource
-
-		ResourceIndexLong.Remove( resource.AssetId );
-		WeakIndexLong.Remove( resource.AssetId );
+		// Only remove entries that index this exact resource. A stale instance whose index
+		// entry was replaced (e.g. re-registered under the same path) must not unregister
+		// the live resource when it gets finalized.
+		var removed = RemoveIndexed( ResourceIndexLong, resource.ResourceIdLong, resource );
+		removed |= RemoveIndexedWeak( WeakIndexLong, resource.ResourceIdLong, resource );
 
 #pragma warning disable CS0618 // Type or member is obsolete
-		ResourceIndex.Remove( resource.ShortAssetId );
-		WeakIndex.Remove( resource.ShortAssetId );
+		if ( RemoveIndexed( ResourceIndex, resource.ResourceId, resource ) )
+		{
+			removed = true;
+			_indexVersion++;
+		}
+		removed |= RemoveIndexedWeak( WeakIndex, resource.ResourceId, resource );
 #pragma warning restore CS0618 // Type or member is obsolete
 
+		removed |= RemoveIndexed( GuidIndex, resource.Guid, resource );
+		removed |= RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
 
-		if ( resource is GameResource gameResource && !gameResource.IsPromise )
+		if ( removed && resource is GameResource gameResource && !gameResource.IsPromise )
 		{
 			IToolsDll.Current?.RunEvent<IEventListener>( i => i.OnUnregister( gameResource ) );
 		}
 	}
 
+	private static bool RemoveIndexed<TKey>( Dictionary<TKey, Resource> index, TKey key, Resource resource )
+	{
+		if ( !index.TryGetValue( key, out var indexed ) || indexed != resource )
+			return false;
+
+		return index.Remove( key );
+	}
+
+	private static bool RemoveIndexedWeak<TKey>( Dictionary<TKey, WeakReference<Resource>> index, TKey key, Resource resource )
+	{
+		if ( !index.TryGetValue( key, out var weakRef ) )
+			return false;
+
+		if ( !weakRef.TryGetTarget( out var target ) )
+		{
+			// A dead entry can't be this resource - we hold a live reference to it.
+			// Prune it, but it doesn't count as unregistering this resource.
+			index.Remove( key );
+			return false;
+		}
+
+		if ( target != resource )
+			return false;
+
+		return index.Remove( key );
+	}
+
+	/// <summary>
+	/// Update the path of a resource, updating the index and re-registering it.
+	/// </summary>
+	internal void MoveResource( Resource resource, string newPath )
+	{
+		ThreadSafe.AssertIsMainThread();
+
+		newPath = Resource.FixPath( newPath );
+
+		if ( string.Equals( resource.ResourcePath, newPath ) )
+			return; // already known at this path, nothing to do
+
+		ThreadSafe.AssertIsMainThread();
+
+		if ( !string.IsNullOrEmpty( resource.ResourcePath ) )
+		{
+			Log.Info( $"Resource moved: {resource.ResourcePath} -> {newPath} ({resource.Guid})" );
+		}
+
+		var isStrong = ResourceIndexLong.GetValueOrDefault( resource.ResourceIdLong ) == resource;
+		Unregister( resource );
+
+		if ( resource is GameResource gr )
+		{
+			gr.Register( newPath );
+		}
+		else if ( isStrong )
+		{
+			resource.SetResourceIdentity( newPath );
+			Register( resource );
+		}
+		else
+		{
+			resource.RegisterWeakResourceId( newPath );
+		}
+	}
+
+	/// <summary>
+	/// Grant a new GUID to a resource, updating the index.
+	/// </summary>
+	internal void AssignGuid( Resource resource, Guid newGuid )
+	{
+		if ( newGuid == Guid.Empty || newGuid == resource.Guid )
+			return;
+
+		var isStrong = resource is GameResource || ResourceIndexLong.GetValueOrDefault( resource.ResourceIdLong ) == resource;
+		if ( isStrong )
+		{
+			RemoveIndexed( GuidIndex, resource.Guid, resource );
+		}
+		else
+		{
+			RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
+		}
+
+		resource.Guid = newGuid;
+
+		if ( resource.Guid == Guid.Empty )
+			return;
+
+		Resource existing;
+		if ( (GuidIndex.TryGetValue( newGuid, out existing ) || WeakGuidIndex.TryGetValue( newGuid, out var existingRef ) && existingRef.TryGetTarget( out existing ))
+			&& !ReferenceEquals( existing, resource ) )
+		{
+			// this should not happen - it would mean we're not updating an existing instance from whatever path, and instead creating a new one with the same ID.
+			Log.Error( $"GUID collision! ({newGuid}) incoming: {resource.ResourcePath}, existing: {existing.ResourcePath}" );
+		}
+
+		if ( isStrong )
+		{
+			GuidIndex[newGuid] = resource;
+		}
+		else
+		{
+			WeakGuidIndex[resource.Guid] = new WeakReference<Resource>( resource );
+		}
+	}
+
+
 	internal void OnHotload()
 	{
 		TypeCache.Clear();
+		ClearAllByType();
 	}
 
 	/// <summary>
@@ -97,16 +244,15 @@ public class ResourceSystem
 
 		_lastWeakPrune = 0;
 
-		var dead = WeakIndex.Where( kvp => !kvp.Value.TryGetTarget( out _ ) ).Select( kvp => kvp.Key ).ToList();
-		foreach ( var key in dead )
+		// Dictionary allows removing the current entry while enumerating, so the sweep allocates nothing
+		foreach ( var (key, weak) in WeakIndex )
 		{
-			WeakIndex.Remove( key );
+			if ( !weak.TryGetTarget( out _ ) ) WeakIndex.Remove( key );
 		}
 
-		var deadNative = WeakIndexLong.Where( kvp => !kvp.Value.TryGetTarget( out _ ) ).Select( kvp => kvp.Key ).ToList();
-		foreach ( var key in deadNative )
+		foreach ( var (key, weak) in WeakIndexLong )
 		{
-			WeakIndexLong.Remove( key );
+			if ( !weak.TryGetTarget( out _ ) ) WeakIndexLong.Remove( key );
 		}
 	}
 
@@ -124,10 +270,14 @@ public class ResourceSystem
 		foreach ( var resource in toDispose )
 		{
 			// Don't wait/rely for finalizer get rid of this immediately
-			resource.Destroy();
+			resource?.Destroy();
 		}
 
+		GuidIndex.Clear();
+		WeakGuidIndex.Clear();
+
 		ResourceIndex.Clear();
+		_indexVersion++;
 		WeakIndex.Clear();
 
 		ResourceIndexLong.Clear();
@@ -135,6 +285,11 @@ public class ResourceSystem
 		PathIndex.Clear();
 
 		TypeCache.Clear();
+		ClearAllByType();
+
+		_referenceInstallCancel.Cancel();
+		_referenceInstallCancel = new();
+		_pendingReferenceInstalls.Clear();
 	}
 
 	/// <summary>
@@ -156,33 +311,60 @@ public class ResourceSystem
 		}
 	}
 
-	internal IBlowoutEngineAsset Get( System.Type t, string filepath )
+	internal Resource Get( System.Type t, ResourceId id )
 	{
-		filepath = Resource.FixPath( filepath );
-		ulong identifier = filepath.FastHash64();
-
-		if ( ResourceIndexLong.TryGetValue( identifier, out var resource ) )
+		// try to load by GUID first
+		if ( id.Guid is Guid guid && guid != default )
 		{
-			if ( resource.GetType().IsAssignableTo( t ) )
-				return resource;
+			Resource resource;
 
-			return null;
+			if ( GuidIndex.TryGetValue( guid, out resource ) )
+			{
+				if ( resource.GetType().IsAssignableTo( t ) )
+					return resource;
+
+				return null;
+			}
+
+			if ( WeakGuidIndex.TryGetValue( guid, out var weakRef ) && weakRef.TryGetTarget( out resource ) )
+			{
+				if ( resource.GetType().IsAssignableTo( t ) )
+					return resource;
+
+				return null;
+			}
 		}
 
-		if ( WeakIndexLong.TryGetValue( identifier, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) )
+		// no GUID match, try to load by path
+		if ( !string.IsNullOrEmpty( id.Path ) )
 		{
-			if ( weakResource.GetType().IsAssignableTo( t ) )
-				return weakResource;
+			string filepath = Resource.FixPath( id.Path );
+			ulong identifier = filepath.FastHash64();
+
+			if ( ResourceIndexLong.TryGetValue( identifier, out var resource ) )
+			{
+				if ( resource.GetType().IsAssignableTo( t ) )
+					return resource;
+
+				return null;
+			}
+
+			if ( WeakIndexLong.TryGetValue( identifier, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) )
+			{
+				if ( weakResource.GetType().IsAssignableTo( t ) )
+					return weakResource;
+			}
 		}
 
 		return null;
 	}
 
+	/// <summary>
+	/// BlowoutTeamSoft: get a cached engine asset of any type by its file path.
+	/// </summary>
 	internal IBlowoutEngineAsset Get( string filepath )
 	{
-		filepath = Resource.FixPath( filepath );
-
-		return Get( typeof(IBlowoutEngineAsset), filepath);
+		return Get( typeof( IBlowoutEngineAsset ), ResourceId.FromPath( filepath ) );
 	}
 
 	/// <summary>
@@ -214,6 +396,22 @@ public class ResourceSystem
 		return default;
 	}
 
+	/// <summary>
+	/// Get a cached resource by GUID.
+	/// </summary>
+	/// <typeparam name="T">Resource type to get.</typeparam>
+	/// <param name="id">GUID of the resource.</param>
+	public T Get<T>( Guid id ) where T : Resource
+	{
+		if ( GuidIndex.TryGetValue( id, out var resource ) )
+			return resource as T;
+
+		if ( WeakGuidIndex.TryGetValue( id, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) )
+			return weakResource as T;
+
+		return default;
+	}
+
 	internal string LookupPath( ulong idLong )
 	{
 		return PathIndex.GetValueOrDefault( idLong );
@@ -232,6 +430,14 @@ public class ResourceSystem
 	}
 
 	/// <summary>
+	/// Get a cached resource
+	/// </summary>
+	internal T Get<T>( ResourceId id ) where T : Resource
+	{
+		return Get( typeof( T ), id ) as T;
+	}
+
+	/// <summary>
 	/// Try to get a cached resource by its file path.
 	/// </summary>
 	/// <typeparam name="T">Resource type to get.</typeparam>
@@ -245,12 +451,37 @@ public class ResourceSystem
 	}
 
 	/// <summary>
+	/// Try to get a cached resource by its GUID.
+	/// </summary>
+	/// <typeparam name="T">Resource type to get.</typeparam>
+	/// <param name="id">GUID of the resource.</param>
+	/// <param name="resource">The retrieved resource, if any.</param>
+	/// <returns>True if resource was retrieved successfully.</returns>
+	public bool TryGet<T>( Guid id, out T resource ) where T : Resource
+	{
+		resource = Get<T>( id );
+		return resource != null;
+	}
+
+	void ClearAllByType()
+	{
+		_allByType.Clear();
+	}
+
+	/// <summary>
 	/// Get all cached resources of given type.
 	/// </summary>
 	/// <typeparam name="T">Resource type to get.</typeparam>
 	public IEnumerable<T> GetAll<T>()
 	{
-		return ResourceIndex.Values.OfType<T>().Distinct();
+		var version = _indexVersion;
+		if ( _allByType.TryGetValue( typeof( T ), out var cached ) && cached.Version == version )
+			return (IReadOnlyList<T>)cached.Items;
+
+		// Threads racing to build the same list build equal ones, so the last one stored wins
+		IReadOnlyList<T> items = Array.AsReadOnly( ResourceIndex.Values.OfType<T>().Distinct().ToArray() );
+		_allByType[typeof( T )] = (version, items);
+		return items;
 	}
 
 	public IEnumerable<IBlowoutEngineAsset> GetAll()
@@ -339,35 +570,28 @@ public class ResourceSystem
 	/// <summary>
 	/// Read compiled resource as JSON from the provided buffer.
 	/// </summary>
-	internal unsafe string ReadCompiledResourceJson( Span<byte> data )
+	internal string ReadCompiledResourceJson( ReadOnlySpan<byte> data )
 	{
-		fixed ( byte* ptr = data )
-		{
-			return EngineGlue.ReadCompiledResourceFileJson( (IntPtr)ptr );
-		}
+		return EngineGlue.ReadCompiledResourceFileJson( data )
+			?? throw new InvalidDataException( "Compiled resource has invalid JSON data or an invalid container." );
 	}
 
 	/// <summary>
 	/// Read compiled resource as JSON from the provided file path.
 	/// </summary>
-	internal unsafe string ReadCompiledResourceJson( BaseFileSystem fs, string fileName )
+	internal string ReadCompiledResourceJson( BaseFileSystem fs, string fileName )
 	{
 		if ( !fs.FileExists( fileName ) )
 			return string.Empty;
 
-		var data = fs.ReadAllBytes( fileName );
-
-		fixed ( byte* ptr = data )
-		{
-			return EngineGlue.ReadCompiledResourceFileJson( (IntPtr)ptr );
-		}
+		return ReadCompiledResourceJson( fs.ReadAllBytes( fileName ) );
 	}
 
 	internal unsafe byte[] ReadCompiledResourceBlock( string blockName, Span<byte> data )
 	{
 		fixed ( byte* ptr = data )
 		{
-			IntPtr blockData = EngineGlue.ReadCompiledResourceFileBlock( blockName, (IntPtr)ptr, out var size );
+			IntPtr blockData = EngineGlue.ReadCompiledResourceFileBlock( blockName, (IntPtr)ptr, data.Length, out var size );
 			if ( blockData == IntPtr.Zero || size <= 0 )
 				return null;
 
@@ -390,7 +614,7 @@ public class ResourceSystem
 		if ( TypeCache.TryGetValue( extension, out resourceAttribute ) )
 			return true;
 
-		resourceAttribute = Game.TypeLibrary.GetAttributes<AssetTypeAttribute>()
+		resourceAttribute = GlobalContext.Current.TypeLibrary.GetAttributes<AssetTypeAttribute>()
 			.FirstOrDefault( x => string.Equals( x.Extension, extension, StringComparison.OrdinalIgnoreCase ) );
 
 		if ( resourceAttribute != null )
@@ -444,7 +668,7 @@ public class ResourceSystem
 		return null;
 	}
 
-	internal T LoadGameResource<T>( string file, BaseFileSystem fs, bool deferPostload = false ) where T : GameResource
+	internal T LoadGameResource<T>( string file, BaseFileSystem fs, bool deferPostload = false, Package sourcePackage = null ) where T : GameResource
 	{
 		var attr = typeof( T ).GetCustomAttribute<AssetTypeAttribute>();
 		if ( attr == null ) return default;
@@ -453,13 +677,14 @@ public class ResourceSystem
 		// but this ain't TypeLibrary kiddo
 		attr.TargetType = typeof( T );
 
-		return LoadGameResource( attr, file, fs, deferPostload ) as T;
+		return LoadGameResource( attr, file, fs, deferPostload, sourcePackage ) as T;
 	}
 
 	/// <summary>
 	/// Loads a Gameresource from disk. Doesn't look at cache. Registers the resource if successful.
+	/// Pass <c>knownToExist</c> for files that came from a directory listing, to skip checking they exist.
 	/// </summary>
-	internal GameResource LoadGameResource( AssetTypeAttribute type, string file, BaseFileSystem fs, bool deferPostload = false )
+	internal GameResource LoadGameResource( AssetTypeAttribute type, string file, BaseFileSystem fs, bool deferPostload = false, Package sourcePackage = null, bool knownToExist = false )
 	{
 		Assert.NotNull( type );
 		Assert.NotNull( file );
@@ -470,7 +695,7 @@ public class ResourceSystem
 
 		try
 		{
-			if ( fs.FileExists( file ) )
+			if ( knownToExist || fs.FileExists( file ) )
 			{
 				data = fs.ReadAllBytes( file );
 			}
@@ -481,8 +706,20 @@ public class ResourceSystem
 				return null;
 			}
 
-			var se = GameResource.GetPromise( type.TargetType, file );
+			ResourceId resourceId = file;
+			if ( g_pResourceSystem.ResolvePathToGuid( file, out Guid resolvedGuid ) )
+			{
+				resourceId.Guid = resolvedGuid;
+			}
+
+			var se = GameResource.GetPromise( type.TargetType, resourceId );
 			if ( se is null ) return null;
+
+			// Attribute the resource to the package it was loaded from (null = local project).
+			// Only overwrite when a package is supplied so aggregate reloads don't clobber a
+			// previously attributed cloud package.
+			if ( sourcePackage is not null )
+				se.Package = sourcePackage;
 
 			se.TryLoadFromData( data );
 
@@ -504,7 +741,20 @@ public class ResourceSystem
 				InstallReferences( se );
 			}
 
-			Register( se );
+			if ( resourceId.Guid is Guid guid && guid != default )
+			{
+				AssignGuid( se, guid );
+			}
+
+			if ( se.ResourcePath != file )
+			{
+				// if the resource was loaded from a different path than it's now on, move it to the new path
+				MoveResource( se, file );
+			}
+			else
+			{
+				Register( se );
+			}
 
 			if ( !deferPostload )
 				se.PostLoadInternal();
@@ -514,13 +764,24 @@ public class ResourceSystem
 		catch ( System.Exception ex )
 		{
 			Log.Warning( ex, $"		Error when deserializing {file} ({ex.Message})" );
+			return null;
 		}
-
-		return null;
 	}
 
 	/// <summary>
-	/// Installs all references for a GameResource 
+	/// Reference installs started by <see cref="InstallReferences"/> that haven't finished yet
+	/// </summary>
+	private readonly List<Task> _pendingReferenceInstalls = new();
+
+	/// <summary>
+	/// Cancelled when this resource system is cleared, so reference installs from a game that's
+	/// closing don't keep going and load their resources into the next one
+	/// </summary>
+	private CancellationTokenSource _referenceInstallCancel = new();
+
+	/// <summary>
+	/// Installs all references for a GameResource. This goes through <see cref="ServerPackages.DownloadAndMount"/>
+	/// so the package's GameResources get loaded too, not just its files mounted.
 	/// </summary>
 	private void InstallReferences( GameResource se )
 	{
@@ -528,7 +789,22 @@ public class ResourceSystem
 
 		foreach ( var r in references )
 		{
-			_ = PackageManager.InstallAsync( new PackageLoadOptions() { PackageIdent = r, ContextTag = "server" } );
+			_pendingReferenceInstalls.Add( ServerPackages.DownloadAndMount( r, _referenceInstallCancel.Token ).AsTask() );
+		}
+	}
+
+	/// <summary>
+	/// Wait for every package install started by <see cref="InstallReferences"/>. Loading a referenced
+	/// package's resources can start more installs, so keep going until there's nothing left.
+	/// </summary>
+	internal async Task WaitForReferencedPackagesAsync( CancellationToken token = default )
+	{
+		while ( _pendingReferenceInstalls.Count > 0 )
+		{
+			var pending = _pendingReferenceInstalls.ToArray();
+			_pendingReferenceInstalls.Clear();
+
+			await Task.WhenAll( pending ).WaitAsync( token );
 		}
 	}
 }
@@ -553,6 +829,11 @@ public static class ResourceLibrary
 	/// <param name="filepath">File path to the resource.</param>
 	public static T Get<T>( string filepath ) where T : IBlowoutEngineAsset => Game.Resources.Get<T>( filepath );
 	public static IBlowoutEngineAsset Get( string filepath ) => Game.Resources.Get( filepath );
+
+	/// <summary>
+	/// Get a cached resource
+	/// </summary>
+	internal static T Get<T>( ResourceId id ) where T : Resource => Game.Resources.Get<T>( id );
 
 	/// <summary>
 	/// Try to get a cached resource by its file path.
@@ -583,17 +864,50 @@ public static class ResourceLibrary
 		Game.Resources.GetAll( filepath, recursive );
 
 	/// <summary>
-	/// Load a resource by its file path.
+	/// Load a resource by its file path. Abstract resource types resolve to the file's concrete type.
 	/// </summary>
 	public static async ValueTask<T> LoadAsync<T>( string path, CancellationToken token = default ) where T : IBlowoutEngineAsset
 	{
-		// try to load cached version first
+		// Validate source paths before cache lookup can normalize a nonexistent _c alias.
+		var type = typeof( T );
+		if ( Game.Resources.TryLoadUncompiledResource( type, path, FileSystem.Mounted, out var uncompiled ) )
+		{
+			return uncompiled is T uncompiledTarget ? uncompiledTarget : default;
+		}
+
+		path = Resource.FixPath( path );
 		if ( TryGet<T>( path, out var cached ) )
 			return cached;
 
+		// Mounts know their resource types. Disk resources use their file extension.
+		if ( type.IsAbstract && !Mounting.MountUtility.IsMountPath( path ) )
+		{
+			var resolvedType = ResolveResourceType( path );
+			if ( resolvedType is null || !resolvedType.IsAssignableTo( type ) ) return default;
+			type = resolvedType;
+		}
+
+		if ( type == typeof( Model ) )
+			return (T)(object)(await Sandbox.Model.LoadAsync( path, token ));
+
+		if ( type == typeof( Material ) )
+			return (T)(object)(await Sandbox.Material.LoadAsync( path, token ));
+
+		if ( Mounting.MountUtility.IsMountPath( path ) )
+		{
+			var mounted = await Mounting.Directory.TryLoadAsync( path );
+			if ( mounted is null )
+				return default;
+
+			if ( mounted is T mountedTarget )
+				return mountedTarget;
+
+			Log.Warning( $"Mounted resource '{path}' is not a '{type.FullName}'." );
+			return default;
+		}
+
 		// Check if the type is a GameResource, and handle it accordingly
-		var type = typeof( T );
-		if ( type.IsSubclassOf( typeof( GameResource ) ) )
+		if ( type.IsAssignableTo( typeof( GameResource ) ) )
 		{
 			if ( type == typeof( PrefabFile ) )
 			{
@@ -604,34 +918,52 @@ public static class ResourceLibrary
 			return Get<T>( path );
 		}
 
-		if ( type == typeof( Model ) )
-		{
-			return (T)(object)(await Sandbox.Model.LoadAsync( path, token ));
-		}
-
-		if ( type == typeof( Material ) )
-		{
-			return (T)(object)(await Sandbox.Material.LoadAsync( path, token ));
-		}
-
 		if ( type == typeof( Shader ) )
 		{
 			return (T)(object)(Sandbox.Shader.Load( path ));
 		}
 
-		return default;
+		using var manifest = AsyncResourceLoader.Load( path );
+		if ( manifest is not null )
+			await manifest.WaitForLoad();
+
+		token.ThrowIfCancellationRequested();
+
+		return Resource.LoadNative( type, path ) is T nativeTarget ? nativeTarget : default;
 	}
 
+	/// <summary>
+	/// BlowoutTeamSoft: load a resource by its file path, synchronously.
+	/// </summary>
 	public static T Load<T>( string path ) where T : IBlowoutEngineAsset
 	{
+		var type = typeof( T );
+		if ( Game.Resources.TryLoadUncompiledResource( type, path, FileSystem.Mounted, out var uncompiled ) )
+		{
+			return uncompiled is T uncompiledTarget ? uncompiledTarget : default;
+		}
+
+		path = Resource.FixPath( path );
+
 		// try to load cached version first
 		if ( TryGet<T>( path, out var cached ) )
 			return cached;
 
-		// Check if the type is a GameResource, and handle it accordingly
-		var type = typeof( T );
-		if ( type.IsSubclassOf( typeof( GameResource ) ) )
+		if ( type.IsAbstract && !Mounting.MountUtility.IsMountPath( path ) )
 		{
+			var resolvedType = ResolveResourceType( path );
+			if ( resolvedType is null || !resolvedType.IsAssignableTo( type ) ) return default;
+			type = resolvedType;
+		}
+
+		// Check if the type is a GameResource, and handle it accordingly
+		if ( type.IsAssignableTo( typeof( GameResource ) ) )
+		{
+			if ( type == typeof( PrefabFile ) )
+			{
+				return (T)(object)PrefabFile.Load( path );
+			}
+
 			// Really should be loaded already I think?
 			return Get<T>( path );
 		}
@@ -651,7 +983,35 @@ public static class ResourceLibrary
 			return (T)(object)(Sandbox.Shader.Load( path ));
 		}
 
-		return default;
+		return Resource.LoadNative( type, path ) is T nativeTarget ? nativeTarget : default;
+	}
+
+	/// <summary>
+	/// Resolve native formats without editor services, then check declared game resource types.
+	/// </summary>
+	private static Type ResolveResourceType( string path )
+	{
+		var extension = System.IO.Path.GetExtension( path );
+		var nativeType = extension switch
+		{
+			".vmdl" => typeof( Model ),
+			".vmat" => typeof( Material ),
+			".vtex" => typeof( Texture ),
+			".vsnd" or ".wav" or ".mp3" or ".ogg" => typeof( SoundFile ),
+#pragma warning disable CS0618
+			".vanmgrph" => typeof( AnimationGraph ),
+#pragma warning restore CS0618
+			".ag" => typeof( Animation.Graph ),
+			".anim" => typeof( Animation.Clip ),
+			".skel" => typeof( Animation.Skeleton ),
+			".shader" => typeof( Shader ),
+			".vphys" => typeof( PhysicsGroupDescription ),
+			_ => null
+		};
+
+		if ( nativeType is not null ) return nativeType;
+
+		return Game.Resources.TryGetType( extension, out var attribute ) ? attribute.TargetType : null;
 	}
 
 	/// <summary>
@@ -664,6 +1024,23 @@ public static class ResourceLibrary
 
 		// try to render it
 		return resource.RenderThumbnail( new() { Width = width, Height = height } );
+	}
+
+	/// <summary>
+	/// Re-render a resource or package thumbnail, update its shared thumb: texture and save it to the local thumbnail cache.
+	/// </summary>
+	public static async Task<bool> RebuildThumbnailAsync( string path )
+	{
+		if ( string.IsNullOrWhiteSpace( path ) ) return false;
+		path = Resource.FixPath( path );
+
+		var ct = GlobalContext.Current.CancellationTokenSource?.Token ?? default;
+		var resource = TextureLoader.ThumbLoader.IsPackage( path ) ? await Cloud.Load<Resource>( path ) : await LoadAsync<Resource>( path );
+		var texture = Texture.Find( $"thumb:{path}" );
+		if ( texture is { IsLoaded: false } )
+			texture = await Texture.LoadAsync( $"thumb:{path}" );
+
+		return !ct.IsCancellationRequested && TextureLoader.ThumbLoader.Render( resource, texture, new ThumbnailCache( path ), rebuild: true );
 	}
 
 	public interface IEventListener

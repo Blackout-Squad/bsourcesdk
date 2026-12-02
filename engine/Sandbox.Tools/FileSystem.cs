@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System;
+using System.IO;
 
 namespace Editor;
 
@@ -79,17 +80,15 @@ public static class FileSystem
 
 		Content = new AggregateFileSystem();
 		Content.CreateAndMount( EngineFileSystem.Root, "/core/" );
-		Content.CreateAndMount( EngineFileSystem.Root, "/addons/base/Assets/" );
 		Content.CreateAndMount( EngineFileSystem.Root, "/addons/citizen/Assets/" );
+		Content.CreateAndMount( EngineFileSystem.Root, "/addons/content/Assets/" );
 		Content.Mount( Cloud );
+		foreach ( var path in EditorContentBuild.BuildCloudPaths( Project.Current ) )
+			Content.Mount( new LocalFileSystem( path ) );
 
 		foreach ( var addon in Project.All.Where( x => x.Active ) )
 		{
-			var contentPath = addon.GetAssetsPath();
-			if ( string.IsNullOrWhiteSpace( contentPath ) ) continue;
-			if ( !System.IO.Directory.Exists( contentPath ) ) continue;
-
-			Content.CreateAndMount( contentPath );
+			Content.Mount( addon.AssetsFileSystem );
 		}
 
 		var watch = Content.Watch();
@@ -120,12 +119,6 @@ public static class FileSystem
 			if ( !asset.IsDeleted && !fileExists )
 			{
 				asset.IsDeleted = true;
-			}
-
-			// Source file for a gameresource was edited, let's compile it (for detecting changes from version control)
-			if ( asset.TryLoadResource<GameResource>( out var gameResource ) )
-			{
-				asset.Compile( false );
 			}
 		}
 
@@ -161,12 +154,21 @@ public static class FileSystem
 		Localization = new LocalFileSystem( localizationFolder );
 
 		var sboxFolder = Path.Combine( root, ".sbox" );
-		Directory.CreateDirectory( sboxFolder );
+		var sboxDirectory = Directory.CreateDirectory( sboxFolder );
 		ProjectTemporary = new LocalFileSystem( sboxFolder );
 
-		// Set folder as hidden. Will hide it from explorer (by default) and from the asset browser
-		var di = new DirectoryInfo( sboxFolder );
-		di.Attributes |= FileAttributes.Hidden;
+		try
+		{
+			var attributes = sboxDirectory.Attributes;
+			if ( !attributes.HasFlag( FileAttributes.Hidden ) )
+			{
+				sboxDirectory.Attributes = attributes | FileAttributes.Hidden;
+			}
+		}
+		catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException )
+		{
+			// The project cache is usable even when the filesystem won't let us hide it.
+		}
 
 		var cloudFolder = Path.Combine( sboxFolder, "cloud" );
 		Directory.CreateDirectory( cloudFolder );

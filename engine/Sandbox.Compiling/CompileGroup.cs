@@ -79,10 +79,6 @@ public class CompileGroup : IDisposable
 	/// </summary>
 	public ICompileReferenceProvider ReferenceProvider { get; set; }
 
-	/// <summary>
-	/// AccessControl instance to use when verifying whitelist. Must be set to enable compile-time access control.
-	/// </summary>
-	public AccessControl AccessControl { get; set; }
 
 	public CompileGroup( string name )
 	{
@@ -324,7 +320,7 @@ public class CompileGroup : IDisposable
 						{
 							if ( diag.Severity <= DiagnosticSeverity.Info ) continue;
 
-							Log.Warning( $"{diag.Severity} | {diag.GetMessage()} - {diag.Location.SourceTree?.FilePath}:{diag.Location.GetLineSpan().StartLinePosition}" );
+							Log.Warning( diag.FormatBuildDiagnostic() );
 						}
 					}
 				}
@@ -363,10 +359,6 @@ public class CompileGroup : IDisposable
 	/// </summary>
 	internal async Task<PortableExecutableReference> FindReferenceAsync( string reference, Compiler fromCompiler )
 	{
-		// To retain backwards compatibility
-		if ( reference == "package.local.base" )
-			reference = "package.base";
-
 		var compiler = FindCompilerByAssemblyName( reference );
 		if ( compiler != null )
 		{
@@ -445,14 +437,17 @@ public class CompileGroup : IDisposable
 		public List<Microsoft.CodeAnalysis.Diagnostic> Diagnostics { get; set; }
 		public List<CompilerOutput> Output { get; set; }
 
+		/// <summary>
+		/// Formats build diagnostics at or above the requested severity.
+		/// </summary>
 		public string BuildDiagnosticsString( DiagnosticSeverity severity = DiagnosticSeverity.Warning )
 		{
 			if ( Diagnostics == null )
 				return "No build result diagnostics found";
 
 			var lines = Diagnostics
-					.Where( x => x.Severity >= severity )
-							.Select( diag => $"{diag.Severity} | {diag.GetMessage()} - {diag.Location?.SourceTree?.FilePath}:{diag?.Location?.GetLineSpan().StartLinePosition}" );
+				.Where( x => x.Severity >= severity )
+				.Select( x => x.FormatBuildDiagnostic() );
 			return string.Join( "\n", lines );
 		}
 	}

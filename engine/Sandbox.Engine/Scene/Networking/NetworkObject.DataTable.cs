@@ -21,7 +21,7 @@ internal sealed partial class NetworkObject
 	void CreateDataTable()
 	{
 		dataTable?.Dispose();
-		dataTable = new();
+		dataTable = new( this );
 
 		RegisterPropertiesRecursive( GameObject );
 	}
@@ -52,7 +52,18 @@ internal sealed partial class NetworkObject
 			// want to add potentially hundreds of entries for OwnerTransfer, etc.
 			RegisterPropertiesRecursive( child, false );
 		}
+
+		if ( go != GameObject )
+			return;
+
+		RefreshKeepsAwake();
+
+		// Polled entries need a pending object even if they haven't reported a change.
+		if ( dataTable.HasPollEntries )
+			MarkDirty();
 	}
+
+	private Func<Connection, bool> _hasControlCondition;
 
 	internal void RegisterProperties( object instance, Guid guid )
 	{
@@ -61,31 +72,41 @@ internal sealed partial class NetworkObject
 		// Register all our Sync properties with the data table.
 		foreach ( var propertyAndAttribute in ReflectionQueryCache.SyncProperties( type ) )
 		{
-			var isHostSync = propertyAndAttribute.Attribute.Flags.HasFlag( SyncFlags.FromHost );
-			var isQuery = propertyAndAttribute.Attribute.Flags.HasFlag( SyncFlags.Query );
-
 			try
 			{
-				var originType = propertyAndAttribute.Property.DeclaringType ?? type;
-				var identity = GetPropertySlot( $"{originType.FullName}.{propertyAndAttribute.Property.Name}".FastHash(), guid );
+				var identity = GetPropertySlot( propertyAndAttribute.NameHash, guid );
 
-				var entry = new NetworkTable.Entry
-				{
-					TargetType = propertyAndAttribute.Property.PropertyType,
-					ControlCondition = c => isHostSync ? c.IsHost : HasControl( c ),
-					GetValue = () => propertyAndAttribute.Property.GetValue( instance ),
-					SetValue = ( v ) => propertyAndAttribute.Property?.SetValue( instance, v ),
-					NeedsQuery = isQuery,
-					DebugName = $"{originType.Name}.{propertyAndAttribute.Property.Name}"
-				};
-
-				dataTable.Register( identity, entry );
+				// Refreshes revisit existing slots. Keep their state without allocating unused accessors.
+				if ( dataTable.IsRegistered( identity ) ) continue;
+				RegisterProperty( instance, propertyAndAttribute, identity );
 			}
 			catch ( Exception e )
 			{
 				Log.Warning( e, $"Got exception when creating network table (reading {GameObject}.{propertyAndAttribute.Property.Name}) - {e.Message}" );
 			}
 		}
+	}
+
+	// Keep the accessor closures out of the already-registered path.
+	private void RegisterProperty( object instance, ReflectionQueryCache.SyncVarPropertyAndAttribute propertyAndAttribute, int identity )
+	{
+		var isHostSync = propertyAndAttribute.Attribute.Flags.HasFlag( SyncFlags.FromHost );
+#pragma warning disable CS0618 // Existing games still rely on Query polling.
+		var isQuery = propertyAndAttribute.Attribute.Flags.HasFlag( SyncFlags.Query );
+#pragma warning restore CS0618
+
+		var entry = new NetworkTable.Entry
+		{
+			TargetType = propertyAndAttribute.Property.PropertyType,
+			ControlCondition = isHostSync ? static c => c.IsHost : _hasControlCondition ??= HasControl,
+			GetValue = () => propertyAndAttribute.Property.GetValue( instance ),
+			SetValue = ( v ) => propertyAndAttribute.Property?.SetValue( instance, v ),
+			Typed = NetworkTable.TypedAccess.Create( instance, propertyAndAttribute.Property ),
+			NeedsQuery = isQuery,
+			DebugName = propertyAndAttribute.DebugName
+		};
+
+		dataTable.Register( identity, entry );
 	}
 
 	/// <summary>
@@ -130,6 +151,13 @@ internal sealed partial class NetworkObject
 	private void ReadDataTable( byte[] data, NetworkTable.ReadFilter filter = null, Connection source = null )
 	{
 		if ( data is null ) return;
+
+		// An owner only writes the slots it controls, [Sync( SyncFlags.FromHost )] stays with the host
+		if ( source is not null && !source.IsHost )
+		{
+			var inner = filter;
+			filter = ( slot, entry ) => entry.HasControl( source ) && (inner is null || inner( slot, entry ));
+		}
 
 		var reader = ByteStream.CreateReader( data );
 		dataTable.Read( ref reader, filter, source );

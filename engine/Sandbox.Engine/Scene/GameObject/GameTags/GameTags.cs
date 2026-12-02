@@ -148,6 +148,8 @@ public class GameTags : ITagSet
 		}
 	}
 
+	public override bool HasAny( ITagSet other ) => other is TagSet tagSet ? tagSet.AnyHasIn( this ) : base.HasAny( other );
+
 	bool AddSingle( string tag )
 	{
 		if ( string.IsNullOrWhiteSpace( tag ) ) return false;
@@ -250,7 +252,7 @@ public class GameTags : ITagSet
 		MarkDirty();
 	}
 
-	void MarkDirty()
+	internal void MarkDirty()
 	{
 		if ( !target.IsValid )
 			return;

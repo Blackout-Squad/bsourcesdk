@@ -20,6 +20,9 @@ public abstract class BaseVirtualPanel : Panel
 	private int _sourceListCount;
 	protected bool _lastCellCreated;
 
+	private RenderFragment<object> _item;
+	private bool _itemChanged;
+
 	/// <summary>
 	/// When true, forces a layout rebuild on the next <see cref="Tick"/>.
 	/// </summary>
@@ -28,8 +31,20 @@ public abstract class BaseVirtualPanel : Panel
 	/// <summary>
 	/// Template used to render an item into a cell panel.
 	/// </summary>
+	/// <remarks>
+	/// Razor sets this every time the parent rebuilds. Existing cells are re-rendered with the new
+	/// template, even if it's the same delegate, because the template can read outside state.
+	/// </remarks>
 	[Parameter]
-	public RenderFragment<object> Item { get; set; }
+	public RenderFragment<object> Item
+	{
+		get => _item;
+		set
+		{
+			_item = value;
+			_itemChanged = true;
+		}
+	}
 
 	/// <summary>
 	/// Called when a cell is created. Allows you to fill the cell in
@@ -42,6 +57,18 @@ public abstract class BaseVirtualPanel : Panel
 	/// </summary>
 	[Parameter]
 	public Action OnLastCell { get; set; }
+
+	// A containing control can use a modified wheel gesture before the viewport scrolls.
+	internal Func<Vector2, bool> HandleWheel { get; set; }
+
+	/// <summary>
+	/// Gives the containing control first use of the wheel, then scrolls normally.
+	/// </summary>
+	public override void OnMouseWheel( Vector2 value )
+	{
+		if ( HandleWheel?.Invoke( value ) == true ) return;
+		base.OnMouseWheel( value );
+	}
 
 	/// <summary>
 	/// Initializes the base virtual panel with default styles.
@@ -207,6 +234,7 @@ public abstract class BaseVirtualPanel : Panel
 		if ( ComputedStyle is null || !IsVisible ) return;
 
 		CheckSourceForChanges();
+		RefreshCellContent();
 
 		// Pull CSS gaps into layout spacing.
 		UpdateLayoutSpacing( new(
@@ -260,6 +288,12 @@ public abstract class BaseVirtualPanel : Panel
 	/// </summary>
 	public int ItemCount => _items.Count;
 
+	internal void RefreshCells()
+	{
+		_cellData.Clear();
+		NeedsRebuild = true;
+	}
+
 	/// <summary>
 	/// Convenience helper that sets <see cref="Items"/>.
 	/// </summary>
@@ -295,19 +329,21 @@ public abstract class BaseVirtualPanel : Panel
 
 		var data = _items[i];
 		var needsRebuild = !_cellData.TryGetValue( i, out var last ) || !EqualityComparer<object>.Default.Equals( last, data );
+		var created = false;
 
 		if ( !_created.TryGetValue( i, out var panel ) || needsRebuild )
 		{
 			panel?.Delete( true );
 
 			panel = Add.Panel( "cell" );
+			created = true;
 			panel.Style.Position = PositionMode.Absolute;
 			panel.ChildContent = Item?.Invoke( data );
 
 			_created[i] = panel;
 			_cellData[i] = data;
 
-			OnCreateCell?.Invoke( panel, data );
+			BuildCellContent( panel, data );
 
 			if ( _items.Count - 1 == i )
 			{
@@ -316,7 +352,32 @@ public abstract class BaseVirtualPanel : Panel
 		}
 
 		PositionPanel( i, panel );
+
+		if ( created ) panel.TickInternal();
 	}
+
+	// Re-render existing cells when the Item template has been set again, like a normal razor child would be.
+	private void RefreshCellContent()
+	{
+		if ( !_itemChanged ) return;
+		_itemChanged = false;
+
+		if ( Item is null ) return;
+
+		foreach ( var (idx, panel) in _created )
+		{
+			if ( !_cellData.TryGetValue( idx, out var data ) )
+				continue;
+
+			panel.ChildContent = Item.Invoke( data );
+			panel.StateHasChanged();
+		}
+	}
+
+	/// <summary>
+	/// Populates a newly visible cell through OnCreateCell.
+	/// </summary>
+	protected virtual void BuildCellContent( Panel cell, object item ) => OnCreateCell?.Invoke( cell, item );
 
 	private void OnCreatedLastCell()
 	{

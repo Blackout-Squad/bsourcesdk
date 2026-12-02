@@ -1,11 +1,17 @@
 ﻿using Sandbox.Internal;
 using System;
+using Sandbox.Diagnostics;
 
 namespace Editor;
 
 
 internal static class ManagedTools
 {
+	static readonly ProfileScope CpuFrame = new( "Editor.ManagedFrame" );
+	static readonly ProfileScope CpuApplication = new( "Editor.ApplicationStartFrame" );
+	static readonly ProfileScope CpuFrameEvents = new( "Editor.FrameEvents" );
+	static readonly ProfileScope CpuThumbnails = new( "Editor.Thumbnails" );
+
 	/// <summary>
 	/// This gets set when the assemblies are changed, which means we may have new tools and menu options.
 	/// This ultimately triggers a tools.refresh on the next frame.
@@ -25,11 +31,7 @@ internal static class ManagedTools
 		// Init steam and log into the api
 		//
 		{
-			//Steamworks.SteamClient.Init( (int)Sandbox.Application.AppId );
-			//AccountLoginTask = AccountInformation.Update();
-
-			Log.Info( "Blowout: Skip steam auth. We don't need that." );
-			AccountLoginTask = AccountInformation.Update();
+			Sandbox.SteamApi.SteamClient.Init();
 		}
 
 		InitFilesystem();
@@ -58,14 +60,18 @@ internal static class ManagedTools
 
 	public static void InitQt()
 	{
-		var root = Environment.CurrentDirectory;
+		// Qt needs real paths on disk, but which case those are spelled in is the filesystem's
+		// business, not ours - so ask it rather than gluing strings onto the working directory.
+		QDir.addSearchPath( "toolimages", FileSystem.Root.GetFullPath( "/core/tools/images" ) );
+		QDir.addSearchPath( "toolimages", FileSystem.Root.GetFullPath( "/addons/tools/assets" ) );
 
-		QDir.addSearchPath( "toolimages", $"{root}/core/tools/images" );
-		QDir.addSearchPath( "toolimages", $"{root}/addons/tools/assets" );
+		// Same for the fonts, which is what bit: this folder is really called Assets, so
+		// enumerating a spelled-out path found nothing and Qt never got a font.
+		const string fontFolder = "/core/fonts";
 
-		foreach ( var file in System.IO.Directory.EnumerateFiles( $"{root}/addons/base/assets/fonts/", "*.ttf" ) )
+		foreach ( var file in FileSystem.Root.FindFile( fontFolder, "*.ttf" ) )
 		{
-			QFontDatabase.addApplicationFont( file );
+			QFontDatabase.addApplicationFont( FileSystem.Root.GetFullPath( $"{fontFolder}/{file}" ) );
 		}
 	}
 
@@ -82,24 +88,27 @@ internal static class ManagedTools
 		Log.Info( "Compiling Tools" );
 		RunFrame();
 
+		// start log in now we start firing Steam callbacks
+		AccountLoginTask = AccountInformation.Update();
+
 		while ( !AccountLoginTask.IsCompleted )
 		{
+			// The normal engine frame hasn't started pumping the login ticket callback yet.
+			SteamNative.Runtime.RunCallbacks();
 			Sandbox.Engine.IToolsDll.Current?.Spin();
 			System.Threading.Thread.Sleep( 16 );
 		}
 
-		// If the avatar was found on the backend, replace the cookie one
 		if ( !string.IsNullOrWhiteSpace( AccountInformation.AvatarJson ) )
-		{
 			Avatar.AvatarJson = AccountInformation.AvatarJson;
-		}
 	}
 
 	static bool _wasActiveWindow;
 
 	public static void RunFrame()
 	{
-		Application.StartFrame();
+		using var cpu = CpuFrame.Start();
+		using ( CpuApplication.Start() ) Application.StartFrame();
 
 		// Release all shortcut key states when the editor loses focus (alt-tab)
 		var isActive = EditorMainWindow.Current?.IsActiveWindow ?? false;
@@ -122,13 +131,19 @@ internal static class ManagedTools
 			BindSystem.Tick();
 		}
 
-		EditorEvent.Run( "tool.frame" );
-		AssetThumbnail.Frame();
+		using ( CpuFrameEvents.Start() ) EditorEvent.Run( "tool.frame" );
+		using ( CpuThumbnails.Start() ) AssetThumbnail.Frame();
 	}
 
 	public static void Shutdown()
 	{
 		stylesWatcher?.Dispose();
+
+		// Panel UI windows and their swap chains, before the render device goes away
+		PanelWindow.DisposeAll();
+		SceneRenderingWidget.ShutdownRendering();
+		PanelSurfaceWidget.ShutdownRendering();
+		EngineLoop.DrainFrameEndDisposables();
 
 		AssetSystem.Shutdown();
 	}
@@ -230,6 +245,8 @@ internal static class ManagedTools
 		return !EditorShortcuts.AllowShortcuts;
 	}
 
+	internal static void RunConsoleCommand( string command ) => Sandbox.ConVarSystem.Run( command );
+
 	internal static void OnToolCommand( string v )
 	{
 		var parts = v.SplitQuotesStrings();
@@ -241,7 +258,11 @@ internal static class ManagedTools
 
 	internal static void StartSplashScreen()
 	{
-		new EditorSplashScreen();
+		// Panel UI is drawn before Bootstrap.Init gets to its normal material preload.
+		Material.Preload();
+		FontManager.Instance.LoadAll( EngineFileSystem.CoreContent );
+		EditorSplashScreen.Singleton = new EditorSplashScreen();
+		EditorSplashScreen.Pump();
 
 		g_pToolFramework2.Spin();
 	}
@@ -250,6 +271,7 @@ internal static class ManagedTools
 	/// </summary>
 	public static void OnQtHeartbeat()
 	{
+		EditorSplashScreen.Pump();
 		BlockingLoopPumper.Pump();
 	}
 }

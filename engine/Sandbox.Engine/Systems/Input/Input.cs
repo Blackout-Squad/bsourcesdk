@@ -9,6 +9,7 @@ namespace Sandbox;
 /// <summary>
 /// Allows querying of player button presses and other inputs.
 /// </summary>
+[Expose]
 public static partial class Input
 {
 	/// <summary>
@@ -35,7 +36,7 @@ public static partial class Input
 	}
 
 	/// <summary>
-	/// True if the mouse cursor is visible (using UI etc)
+	/// Whether input is in cursor mode. Can be true even when <see cref="Mouse.CursorType"/> is <c>"none"</c>.
 	/// </summary>
 	public static bool MouseCursorVisible
 	{
@@ -188,16 +189,18 @@ public static partial class Input
 	{
 		if ( Application.IsHeadless ) return name;
 
-		var action = InputActions?
-			.FirstOrDefault( x => string.Equals( x.Name, name, StringComparison.OrdinalIgnoreCase ) );
+		if ( string.IsNullOrWhiteSpace( name ) ) return null;
 
-		if ( action is null )
+		// HUDs ask every frame: warn once per missing action, like Down/Pressed
+		var index = GetActionIndex( name );
+		if ( index == -1 )
 		{
-			Log.Warning( $"Couldn't find Input Action called \"{name}\"" );
+			if ( MissingActions.Add( name ) )
+				Log.Warning( $"Couldn't find Input Action called \"{name}\"" );
 			return null;
 		}
 
-		return GetButtonOrigin( action, ignoreController );
+		return GetButtonOrigin( InputActions[index], ignoreController );
 	}
 
 	/// <summary>
@@ -206,7 +209,7 @@ public static partial class Input
 	internal static string GetLocalKeyName( string key )
 	{
 		if ( Application.IsHeadless ) return key;
-		var buttonCode = NativeEngine.InputSystem.StringToButtonCode( key );
-		return NativeEngine.InputSystem.GetKeyDisplayName( buttonCode );
+		var buttonCode = Sandbox.Engine.KeyTranslation.StringToButtonCode( key );
+		return Sandbox.Engine.KeyTranslation.GetKeyDisplayName( buttonCode );
 	}
 }

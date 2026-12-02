@@ -3,6 +3,7 @@
 /// <summary>
 /// Information about a single mount
 /// </summary>
+[Expose]
 public struct MountInfo
 {
 	/// <summary>
@@ -37,6 +38,7 @@ public struct MountInfo
 /// <summary>
 /// Information about a mount resource
 /// </summary>
+[Expose]
 public struct MountResourceInfo
 {
 	/// <inheritdoc cref="ResourceLoader.Path" />
@@ -45,6 +47,16 @@ public struct MountResourceInfo
 	/// <inheritdoc cref="ResourceLoader.Name" />
 	public string Name { get; init; }
 
+	/// <summary>
+	/// The thumbnail for this resource, if provided by the loader.
+	/// </summary>
+	public Texture Thumbnail { get; init; }
+
+	/// <summary>
+	/// The display title for this resource, if provided by the loader.
+	/// </summary>
+	public string Title { get; init; }
+
 	/// <inheritdoc cref="ResourceLoader.Flags" />
 	public ResourceFlags Flags { get; init; }
 
@@ -52,6 +64,27 @@ public struct MountResourceInfo
 	{
 		Name = e.Name;
 		Path = e.Path;
+		Thumbnail = (e as IThumbnailProvider)?.Thumbnail;
+		Title = (e as ITitleProvider)?.Title;
 		Flags = e.Flags;
 	}
+}
+
+
+[Expose]
+public interface IThumbnailProvider
+{
+	Texture Thumbnail { get; }
+}
+
+/// <summary>
+/// A mount resource with a display title, shown beside its file name (a map's name, like "Hangar" for E1M1).
+/// </summary>
+[Expose]
+public interface ITitleProvider
+{
+	/// <summary>
+	/// The display title, or null to show only the file name.
+	/// </summary>
+	string Title { get; }
 }

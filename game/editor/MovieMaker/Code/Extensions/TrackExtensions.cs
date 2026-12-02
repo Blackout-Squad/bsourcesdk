@@ -1,4 +1,5 @@
-﻿using Sandbox.MovieMaker;
+﻿using System.Collections;
+using Sandbox.MovieMaker;
 using Sandbox.MovieMaker.Compiled;
 using Sandbox.MovieMaker.Properties;
 using System.Linq;
@@ -45,8 +46,31 @@ public static class TrackExtensions
 	{
 		return listView.UnlockedTracks
 			.Where( x => x is { Track: ProjectReferenceTrack<SkinnedModelRenderer> } )
-			.Where( x => x.Find( nameof( SkinnedModelRenderer.Parameters ) )?.Children.Any(
-				y => y.Track is IProjectPropertyTrack propertyTrack && propertyTrack.GetBlocks( timeRange ).Any() ) ?? false );
+			.Where( x => x.GetAnimParamTracks().Any(
+				y => y.Track is IProjectPropertyTrack propertyTrack && propertyTrack.GetBlocks( timeRange ).Any() ) );
+	}
+
+	/// <summary>
+	/// Path from a <see cref="SkinnedModelRenderer"/> to its anim graph parameters.
+	/// </summary>
+	public const string AnimParamsPath = $"{nameof( SkinnedModelRenderer.Animation )}.{nameof( Sandbox.Animation.AnimationAccessor.Parameters )}";
+
+	/// <summary>
+	/// Path from a <see cref="SkinnedModelRenderer"/> to its anim graph triggers.
+	/// </summary>
+	public const string AnimTriggersPath = $"{nameof( SkinnedModelRenderer.Animation )}.{GraphTriggerAccessor.PropertyName}";
+
+	/// <summary>
+	/// Anim graph parameter tracks of a <see cref="SkinnedModelRenderer"/> track: in its <see cref="AnimParamsPath"/>,
+	/// its <see cref="AnimTriggersPath"/>, and in the legacy <see cref="SkinnedModelRenderer.Parameters"/>.
+	/// </summary>
+	public static IEnumerable<TrackView> GetAnimParamTracks( this TrackView rendererView )
+	{
+#pragma warning disable CS0618
+		return (rendererView.Find( AnimParamsPath )?.Children ?? [])
+			.Concat( rendererView.Find( AnimTriggersPath )?.Children ?? [] )
+			.Concat( rendererView.Find( nameof( SkinnedModelRenderer.Parameters ) )?.Children ?? [] );
+#pragma warning restore CS0618
 	}
 
 	public static IReadOnlyList<ICompiledPropertyTrack> BakeAnimation( this SkinnedModelRenderer renderer, MovieTimeRange timeRange, BakeAnimationsOptions? options = null )
@@ -146,6 +170,24 @@ public static class TrackExtensions
 		finally
 		{
 			dummyWorld.Delete();
+		}
+	}
+
+	public static IEnumerable<TrackView> SelectDescendants( this IEnumerable<TrackView> trackViews )
+	{
+		var queue = new Queue<TrackView>( trackViews );
+		var set = new HashSet<TrackView>();
+
+		while ( queue.TryDequeue( out var next ) )
+		{
+			if ( !set.Add( next ) ) continue;
+
+			yield return next;
+
+			foreach ( var child in next.Children )
+			{
+				queue.Enqueue( child );
+			}
 		}
 	}
 }

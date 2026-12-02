@@ -47,10 +47,43 @@ namespace Topten.RichTextKit
 					value = 0;
 				if ( _maxWidth != value )
 				{
+					var keep = LayoutHoldsAtMaxWidth( value );
 					_maxWidth = value;
-					InvalidateLayout();
+					if ( keep )
+						_maxWidthResolved = _noWrap && _overflow == TextOverflow.None ? float.MaxValue : (value ?? float.MaxValue);
+					else
+						InvalidateLayout();
 				}
 			}
+		}
+
+		/// <summary>
+		/// Whether laying out again at a new max width would give the current layout: it's up to date, left aligned (other
+		/// alignments place lines against the max width), with no line limit or overflow handling (which use the width to
+		/// cut lines), laid out without a width (or at this one), and every line, trailing whitespace included, fits the new
+		/// width: lines only wrap where they don't. A label measured unbounded and then laid out at its own width keeps its
+		/// layout this way.
+		/// </summary>
+		bool LayoutHoldsAtMaxWidth( float? value )
+		{
+			if ( _needsLayout || _truncated || _maxLines.HasValue || _overflow != TextOverflow.None ) return false;
+			if ( ResolveTextAlignment() != TextAlignment.Left ) return false;
+
+			var resolved = _noWrap ? float.MaxValue : (value ?? float.MaxValue);
+			if ( resolved == _maxWidthResolved ) return true;
+
+			// Only from a layout made without a width, so no line was wrapped, while every line still fits, with room to spare
+			// for rounding in the line breaker's sums
+			if ( _maxWidthResolved != float.MaxValue ) return false;
+			foreach ( var line in _lines )
+			{
+				foreach ( var run in line.RunsInternal )
+				{
+					if ( run.XCoord + run.Width + 0.5f > resolved ) return false;
+				}
+			}
+
+			return true;
 		}
 
 		/// <summary>
@@ -268,6 +301,8 @@ namespace Topten.RichTextKit
 			if ( _truncated )
 				return;
 
+			_layoutVersion++;
+
 			if ( _lines.Count == 0 )
 				throw new InvalidOperationException( "Ellipsis can't be appended to a text block with no lines" );
 
@@ -336,6 +371,7 @@ namespace Topten.RichTextKit
 			if ( !force && !_needsLayout )
 				return;
 			_needsLayout = false;
+			_layoutVersion++;
 
 			// Resolve max width/height
 			_maxWidthResolved = _maxWidth ?? float.MaxValue;
@@ -355,8 +391,7 @@ namespace Topten.RichTextKit
 			_wordBoundaryIndicies.Clear();
 			_measuredHeight = 0;
 			_measuredWidth = 0;
-			_leftOverhang = null;
-			_rightOverhang = null;
+			_overhang = null;
 			_truncated = false;
 
 			// Only layout if actually have some text
@@ -374,6 +409,86 @@ namespace Topten.RichTextKit
 		}
 
 		/// <summary>
+		/// Measures the longest segment between permitted line breaks, without changing the current layout.
+		/// Emergency word wrapping and overflow truncation do not affect intrinsic width.
+		/// </summary>
+		/// <param name="availableWidth">Null measures min-content width; NaN measures max-content.
+		/// A finite width measures intrinsic height at that available width.</param>
+		/// <param name="preserveSpaces">Preserve spaces and allow a break after each, as in CSS break-spaces.</param>
+		/// <param name="reserveTrailingLine">Reserve the empty caret line after a trailing newline.</param>
+		public SKSize MeasureMinContent( float? availableWidth = null, bool preserveSpaces = false, bool reserveTrailingLine = false )
+		{
+			if ( Length == 0 ) return SKSize.Empty;
+
+			var block = new TextBlock { FontMapper = FontMapper, BaseDirection = BaseDirection, NoWrap = NoWrap, WordBreak = WordBreak };
+			try
+			{
+				foreach ( var run in StyleRuns )
+					block.AddText( run.CodePoints, run.Style );
+
+				float width = availableWidth is { } constraint && float.IsFinite( constraint )
+					? Math.Max( 0, constraint ) : block.MeasuredWidth;
+				if ( availableWidth is null && !NoWrap )
+				{
+					var breaker = new LineBreaker();
+					breaker.Reset( block.CodePoints.AsSlice() );
+					var breaks = WordBreak == WordBreakMode.Character
+						? block.CaretIndicies.Select( x => new LineBreak( x, x ) ).ToList()
+						: breaker.GetBreaks();
+					if ( preserveSpaces )
+					{
+						var preserved = new List<LineBreak>();
+						foreach ( var br in breaks )
+						{
+							int end = br.PositionMeasure;
+							while ( end < br.PositionWrap && block.CodePoints[end] == ' ' )
+							{
+								end++;
+								preserved.Add( new LineBreak( end, end ) );
+							}
+							if ( end == br.PositionMeasure || end < br.PositionWrap ) preserved.Add( new LineBreak( end, br.PositionWrap, br.Required ) );
+						}
+						breaks = preserved;
+					}
+
+					width = 0;
+					int start = 0;
+					int runIndex = 0;
+					foreach ( var lineBreak in breaks )
+					{
+						float segmentWidth = 0;
+						while ( runIndex < block.FontRuns.Count && block.FontRuns[runIndex].End <= start ) runIndex++;
+						for ( int i = runIndex; i < block.FontRuns.Count; i++ )
+						{
+							var run = block.FontRuns[i];
+							if ( run.Start >= lineBreak.PositionMeasure ) break;
+							var from = Math.Max( start, run.Start );
+							var to = Math.Min( lineBreak.PositionMeasure, run.End );
+							if ( to > from ) segmentWidth += run.LeadingWidth( to ) - run.LeadingWidth( from );
+						}
+						width = Math.Max( width, segmentWidth );
+						start = lineBreak.PositionWrap;
+					}
+				}
+
+				// Match the UI text measure's rounding and one-pixel wrapping allowance. Returning
+				// unwrapped height here would poison layout cache reuse at the intrinsic width.
+				// Return the unconstrained pass's pooled runs before shaping the constrained pass.
+				block.Clear();
+				foreach ( var run in StyleRuns )
+					block.AddText( run.CodePoints, run.Style );
+				block.MaxWidth = MathF.Ceiling( width ) + 1;
+				var height = block.MeasuredHeight;
+				if ( reserveTrailingLine && block.Lines.Count > 0 ) height += block.Lines[^1].Height;
+				return new SKSize( width, height );
+			}
+			finally
+			{
+				block.Clear();
+			}
+		}
+
+		/// <summary>
 		/// Get all font runs for this text block
 		/// </summary>
 		public IReadOnlyList<FontRun> FontRuns
@@ -386,6 +501,20 @@ namespace Topten.RichTextKit
 		}
 
 		/// <summary>
+		/// Changes whenever the lines, font runs or glyph positions do, so whatever is built from them can be cached
+		/// </summary>
+		public int LayoutVersion
+		{
+			get
+			{
+				Layout();
+				return _layoutVersion;
+			}
+		}
+
+		int _layoutVersion;
+
+		/// <summary>
 		/// Get all the lines for this text block
 		/// </summary>
 		public IReadOnlyList<TextLine> Lines
@@ -395,92 +524,6 @@ namespace Topten.RichTextKit
 				Layout();
 				return _lines;
 			}
-		}
-
-		/// <summary>
-		/// Paint this text block
-		/// </summary>
-		/// <param name="canvas">The Skia canvas to paint to</param>
-		/// <param name="options">Options controlling the paint operation</param>
-		public void Paint( SKCanvas canvas, TextPaintOptions options = null )
-		{
-			// Ensure have options
-			if ( options == null )
-				options = TextPaintOptions.Default;
-
-			// Ensure layout done
-			Layout();
-
-			// Create context
-			var ctx = new PaintTextContext()
-			{
-				Canvas = canvas,
-				Options = options,
-			};
-
-			ctx.Shader = options.TextGradient?.CreateShader( MeasuredWidth, MeasuredHeight, MeasuredPadding.Left );
-
-			// Prepare selection
-			if ( options.Selection.HasValue )
-			{
-				ctx.SelectionStart = options.Selection.Value.Minimum;
-				ctx.SelectionEnd = options.Selection.Value.Maximum;
-				ctx.PaintSelectionBackground = new SKPaint()
-				{
-					Color = options.SelectionColor,
-					IsStroke = false,
-					IsAntialias = false,
-				};
-				if ( options.SelectionHandleScale != 0 && options.SelectionHandleColor.Alpha > 0 )
-				{
-					ctx.SelectionHandleScale = options.SelectionHandleScale;
-					ctx.PaintSelectionHandle = new SKPaint()
-					{
-						Color = options.SelectionHandleColor,
-						IsStroke = false,
-						IsAntialias = true,
-					};
-				}
-			}
-			else
-			{
-				ctx.SelectionStart = -1;
-				ctx.SelectionEnd = -1;
-			}
-
-			foreach ( var l in _lines )
-			{
-				l.PaintBackground( ctx );
-			}
-
-			// Paint each line
-			foreach ( var l in _lines )
-			{
-				l.Paint( ctx );
-			}
-
-			// Clean up
-			ctx.PaintSelectionBackground?.Dispose();
-			ctx.Shader?.Dispose();
-		}
-
-		/// <summary>
-		/// Paint this text block
-		/// </summary>
-		/// <param name="canvas">The Skia canvas to paint to</param>
-		/// <param name="position">The top left position within the canvas to draw at</param>
-		/// <param name="options">Options controlling the paint operation</param>
-		public void Paint( SKCanvas canvas, SKPoint position, TextPaintOptions options = null )
-		{
-			// Translate
-			canvas.Save();
-			canvas.Translate( position.X, position.Y );
-
-			// Paint it
-			Paint( canvas, options );
-
-			// Restore and done!
-			canvas.Restore();
 		}
 
 		/// <summary>
@@ -611,31 +654,31 @@ namespace Topten.RichTextKit
 
 
 		/// <summary>
-		/// Gets the actual measured overhang in each direction based on the 
-		/// fonts used, and the supplied text.
+		/// How far glyph ink reaches past the measured text rectangle on each side, based on the
+		/// fonts used and the supplied text. Italic tails, accents and tight side bearings all land here.
 		/// </summary>
 		/// <remarks>
-		/// The return rectangle describes overhang amounts for each edge - not 
-		/// rectangle co-ordinates.
+		/// The text rectangle is MeasuredPadding.Left .. MeasuredPadding.Left + MeasuredWidth horizontally
+		/// and 0 .. MeasuredHeight vertically. The return rectangle describes overhang amounts for each
+		/// edge - not rectangle co-ordinates. Values are never negative.
 		/// </remarks>
 		public SKRect MeasuredOverhang
 		{
 			get
 			{
 				Layout();
-				if ( !_leftOverhang.HasValue )
+				if ( !_overhang.HasValue )
 				{
-					var right = _maxWidth ?? MeasuredWidth;
-					float leftOverhang = 0;
-					float rightOverhang = 0;
+					var pad = MeasuredPadding;
+					var textRect = new SKRect( pad.Left, 0, pad.Left + MeasuredWidth, MeasuredHeight );
+					var overhang = new SKRect();
 					foreach ( var l in _lines )
 					{
-						l.UpdateOverhang( right, ref leftOverhang, ref rightOverhang );
+						l.UpdateOverhang( textRect, ref overhang );
 					}
-					_leftOverhang = leftOverhang;
-					_rightOverhang = rightOverhang;
+					_overhang = overhang;
 				}
-				return new SKRect( _leftOverhang.Value, 0, _rightOverhang.Value, 0 );
+				return _overhang.Value;
 			}
 		}
 
@@ -1048,14 +1091,9 @@ namespace Topten.RichTextKit
 		float _measuredWidth;
 
 		/// <summary>
-		/// The required left overhang
+		/// Cached glyph ink overhang beyond the measured text rectangle, see <see cref="MeasuredOverhang"/>
 		/// </summary>
-		float? _leftOverhang = null;
-
-		/// <summary>
-		/// The required left overhang
-		/// </summary>
-		float? _rightOverhang = null;
+		SKRect? _overhang = null;
 
 		/// <summary>
 		/// Indicates if the text was truncated by max height/max lines limitations
@@ -1337,8 +1375,9 @@ namespace Topten.RichTextKit
 			if ( length == 0 )
 				return;
 
-			// Get the typeface
+			// Match fallback fonts before applying low-level axis overrides to the selected faces.
 			var typeface = TypefaceFromStyle( style );
+			var primary = VariableTypeface.Resolve( typeface, style );
 
 			// Get the slice of code points
 			var codePointsSlice = _codePoints.SubSlice( start, length );
@@ -1346,7 +1385,8 @@ namespace Topten.RichTextKit
 			// Split into font fallback runs
 			foreach ( var fontRun in FontFallback.GetFontRuns( codePointsSlice, typeface, style.ReplacementCharacter ) )
 			{
-				AddFontRun( styleRun, start + fontRun.Start, fontRun.Length, direction, style, fontRun.Typeface, typeface );
+				var face = fontRun.Typeface == typeface ? primary : VariableTypeface.Resolve( fontRun.Typeface, style );
+				AddFontRun( styleRun, start + fontRun.Start, fontRun.Length, direction, style, face, primary );
 			}
 		}
 
@@ -1487,7 +1527,7 @@ namespace Topten.RichTextKit
 			fontRun.Descent = shaped.Descent;
 			fontRun.Leading = shaped.Leading;
 			fontRun.Width = shaped.EndXCoord.X;
-			fontRun.SpaceWidth = typeface.ToFont( fontRun.Style.FontSize ).MeasureText( spaceCharacter );
+			fontRun.SpaceWidth = shaper.GetSpaceWidth( style.FontSize );
 
 			return fontRun;
 		}
@@ -1680,7 +1720,7 @@ namespace Topten.RichTextKit
 					if ( fr.Direction != _resolvedBaseDirection )
 					{
 						// What is this a fallback for?
-						var asFallbackFor = TypefaceFromStyle( fr.Style, false );
+						var asFallbackFor = VariableTypeface.Resolve( TypefaceFromStyle( fr.Style ), fr.Style );
 
 						// Create a new font run over the same text span but using the base direction
 						_fontRuns[i] = CreateFontRun( fr.StyleRun, fr.CodePoints, _resolvedBaseDirection, fr.Style, fr.Typeface, asFallbackFor );
@@ -2117,8 +2157,6 @@ namespace Topten.RichTextKit
 		/// </summary>
 		static Utf32Buffer ellipsis = new Utf32Buffer( "…" );
 
-		static ushort[] spaceCharacter = { ' ' };
-
 		/// <summary>
 		/// Create a special font run containing the ellipsis character
 		/// based on an existing run
@@ -2132,9 +2170,11 @@ namespace Topten.RichTextKit
 
 			// Split into font fallback runs (there should only ever be just one)
 			var fontRun = FontFallback.GetFontRuns( ellipsis.AsSlice(), typeface ).Single();
+			var primary = VariableTypeface.Resolve( typeface, basedOn.Style );
+			var face = fontRun.Typeface == typeface ? primary : VariableTypeface.Resolve( fontRun.Typeface, basedOn.Style );
 
 			// Create the new run and mark is as a special run type for ellipsis
-			var fr = CreateFontRun( basedOn.StyleRun, ellipsis.SubSlice( fontRun.Start, fontRun.Length ), _resolvedBaseDirection, basedOn.Style, fontRun.Typeface, typeface );
+			var fr = CreateFontRun( basedOn.StyleRun, ellipsis.SubSlice( fontRun.Start, fontRun.Length ), _resolvedBaseDirection, basedOn.Style, face, primary );
 			fr.RunKind = FontRunKind.Ellipsis;
 
 			// Done

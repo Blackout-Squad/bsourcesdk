@@ -177,12 +177,33 @@ public sealed class BinderTest : SceneTestBase
 	/// Tests accessing <see cref="SkinnedModelRenderer.Parameters"/>.
 	/// </summary>
 	[TestMethod]
+#pragma warning disable CS0618
 	public void AnimGraphParameters()
 	{
 		var goTrack = MovieClip.RootGameObject( "Example" );
 		var cmpTrack = goTrack.Component<SkinnedModelRenderer>();
 		var paramsTrack = cmpTrack.Property<SkinnedModelRenderer.ParameterAccessor>(
 			nameof( SkinnedModelRenderer.Parameters ) );
+		var paramTrack = paramsTrack.Property<float>( "example" );
+
+		// If we can't access, will be an UnknownProperty with IsValid = false
+
+		Assert.IsTrue( TrackBinder.Default.Get( paramTrack ).IsValid );
+	}
+#pragma warning restore CS0618
+
+	/// <summary>
+	/// Tests accessing <see cref="Sandbox.Animation.AnimationAccessor.Parameters"/>.
+	/// </summary>
+	[TestMethod]
+	public void GraphParameters()
+	{
+		var goTrack = MovieClip.RootGameObject( "Example" );
+		var cmpTrack = goTrack.Component<SkinnedModelRenderer>();
+		var animationTrack = cmpTrack.Property<Sandbox.Animation.AnimationAccessor>(
+			nameof( SkinnedModelRenderer.Animation ) );
+		var paramsTrack = animationTrack.Property<Sandbox.Animation.GraphParameters>(
+			nameof( Sandbox.Animation.AnimationAccessor.Parameters ) );
 		var paramTrack = paramsTrack.Property<float>( "example" );
 
 		// If we can't access, will be an UnknownProperty with IsValid = false
@@ -326,6 +347,55 @@ public sealed class BinderTest : SceneTestBase
 		item0Property.Value = new Vector3( 10f, 20f, 30f );
 
 		Assert.AreEqual( new Vector3( 10f, 20f, 30f ), component.List[0] );
+	}
+
+	private static ITrackProperty<GameObjectFlags> CreateFlagsTarget()
+	{
+		return TrackBinder.Default.Get( MovieClip.RootGameObject( "Example" ).Property<GameObjectFlags>( nameof( GameObject.Flags ) ) );
+	}
+
+	[TestMethod]
+	public void FlagsEnumExisting()
+	{
+		var flagsTarget = CreateFlagsTarget();
+		var absoluteTarget = TrackProperty.Create( flagsTarget, nameof( GameObjectFlags.Absolute ) );
+
+		Assert.IsNotNull( absoluteTarget );
+		Assert.AreEqual( typeof( bool ), absoluteTarget.TargetType );
+	}
+
+	[TestMethod]
+	public void FlagsEnumNonExisting()
+	{
+		var flagsTarget = CreateFlagsTarget();
+
+		Assert.IsNull( TrackProperty.Create( flagsTarget, "DefinitelyNotReal" ) );
+	}
+
+	/// <summary>
+	/// Edge case: don't create properties for 0-valued enum members.
+	/// </summary>
+	[TestMethod]
+	public void FlagsEnumForbidNone()
+	{
+		var flagsTarget = CreateFlagsTarget();
+
+		Assert.IsNull( TrackProperty.Create( flagsTarget, nameof( GameObjectFlags.None ) ) );
+	}
+
+	[TestMethod]
+	public void FlagsEnumGetAll()
+	{
+		var flagsTarget = CreateFlagsTarget();
+		var names = TrackProperty.GetAll( flagsTarget ).Select( x => x.Name ).ToArray();
+
+		foreach ( var name in names )
+		{
+			Console.WriteLine( name );
+		}
+
+		Assert.IsTrue( names.Contains( nameof( GameObjectFlags.Absolute ) ) );
+		Assert.IsFalse( names.Contains( nameof( GameObjectFlags.None ) ) );
 	}
 
 	[TestMethod]
@@ -609,6 +679,64 @@ public sealed class BinderTest : SceneTestBase
 		Assert.IsNull( go.GetComponent<PlayerController>() );
 	}
 
+
+	/// <summary>
+	/// Assume that <see cref="MapInstance"/> will create the objects it loaded, so don't create tracks with
+	/// <see cref="TrackFlags.MapObject"/> (or anything inside them) with
+	/// <see cref="TrackBinder.CreateTargets(IMovieClip,GameObject)"/>. Objects created at runtime and parented to the
+	/// map instance should still be created.
+	/// </summary>
+	[TestMethod]
+	public void SkipCreatingMapObjectTargets()
+	{
+		var mapObjTrack = MovieClip.RootGameObject( "Map" );
+		var mapInstTrack = mapObjTrack.Component<MapInstance>( metadata: new TrackMetadata( Flags: TrackFlags.MapObject ) );
+		var mapPropTrack = mapObjTrack.GameObject( "Prop", metadata: new TrackMetadata( Flags: TrackFlags.MapObject ) );
+		var mapPropRendererTrack = mapPropTrack.Component<ModelRenderer>();
+		var mapPropChildTrack = mapPropTrack.GameObject( "Child" );
+		var effectTrack = mapObjTrack.GameObject( "Impact Effect" );
+
+		var clip = MovieClip.FromTracks( mapInstTrack, mapPropRendererTrack, mapPropChildTrack, effectTrack );
+
+		var binder = new TrackBinder();
+
+		binder.CreateTargets( clip );
+
+		Assert.IsTrue( binder.Get( mapInstTrack ).IsBound );
+		Assert.IsTrue( binder.Get( effectTrack ).IsBound );
+
+		Assert.IsFalse( binder.Get( mapPropTrack ).IsBound );
+		Assert.IsFalse( binder.Get( mapPropRendererTrack ).IsBound );
+		Assert.IsFalse( binder.Get( mapPropChildTrack ).IsBound );
+	}
+
+	/// <summary>
+	/// A <see cref="MapInstance"/> track without <see cref="TrackFlags.MapObject"/>, like in movies recorded before
+	/// it existed, or for legacy maps, means <see cref="TrackBinder.CreateTargets(IMovieClip,GameObject)"/> skips
+	/// everything inside it.
+	/// </summary>
+	[TestMethod]
+	public void SkipCreatingChildrenOfUntaggedMapInstance()
+	{
+		var mapObjTrack = MovieClip.RootGameObject( "Map" );
+		var mapInstTrack = mapObjTrack.Component<MapInstance>();
+		var mapPropTrack = mapObjTrack.GameObject( "Prop" );
+		var mapPropRendererTrack = mapPropTrack.Component<ModelRenderer>();
+		var otherTrack = MovieClip.RootGameObject( "Other" );
+
+		var clip = MovieClip.FromTracks( mapInstTrack, mapPropRendererTrack, otherTrack );
+
+		var binder = new TrackBinder();
+
+		binder.CreateTargets( clip );
+
+		Assert.IsTrue( binder.Get( mapInstTrack ).IsBound );
+		Assert.IsTrue( binder.Get( otherTrack ).IsBound );
+
+		Assert.IsFalse( binder.Get( mapPropTrack ).IsBound );
+		Assert.IsFalse( binder.Get( mapPropRendererTrack ).IsBound );
+	}
+
 	/// <summary>
 	/// Test (de)serializing a <see cref="TrackBinder"/>.
 	/// </summary>
@@ -647,7 +775,47 @@ public sealed class BinderTest : SceneTestBase
 		Assert.IsTrue( target.IsBound );
 	}
 
+	/// <summary>
+	/// Edge case for multiple GameObject.Enabled tracks being bound to the same object.
+	/// Enabled tracks default to <c>false</c> outside of a block, but we need to make
+	/// sure this works across multiple tracks.
+	/// </summary>
+	[TestMethod]
+	public void MultipleEnableTracks()
+	{
+		var goTrack = MovieClip.RootGameObject( "Example" );
+
+		var track1 = goTrack
+			.Property<bool>( nameof( GameObject.Enabled ) )
+			.WithConstant( (1.0, 2.0), true );
+
+		var track2 = goTrack
+			.Property<bool>( nameof( GameObject.Enabled ) )
+			.WithConstant( (3.0, 4.0), true );
+
+		var clip = MovieClip.FromTracks( goTrack, track1, track2 );
+		var exampleObject = new GameObject( true, "Example" );
+
+		Assert.IsTrue( TrackBinder.Default.Get( track1 ).IsBound );
+		Assert.AreEqual( TrackBinder.Default.Get( track1 ), TrackBinder.Default.Get( track2 ) );
+
+		clip.Update( 0.5, TrackBinder.Default );
+		Assert.IsFalse( exampleObject.Enabled );
+
+		clip.Update( 1.5, TrackBinder.Default );
+		Assert.IsTrue( exampleObject.Enabled );
+
+		clip.Update( 2.5, TrackBinder.Default );
+		Assert.IsFalse( exampleObject.Enabled );
+
+		clip.Update( 3.5, TrackBinder.Default );
+		Assert.IsTrue( exampleObject.Enabled );
+
+		clip.Update( 4.5, TrackBinder.Default );
+		Assert.IsFalse( exampleObject.Enabled );
+	}
 }
+
 
 public class ExampleComponent : Component
 {

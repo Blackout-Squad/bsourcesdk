@@ -151,6 +151,9 @@ public class Class
 
 			// Get a pointer to the binding
 			AddHandleFunction( "GetBindingPtr", new ArgPointer(), $"return (({strong}*) self)->GetBinding();", true );
+
+			// Get the GUID of this resource
+			AddHandleFunction( "GetGuid", Arg.Parse( "Guid", ArgRole.Return ), $"return (({strong}*)self)->GetGuid();", true );
 		}
 	}
 
@@ -205,14 +208,7 @@ public class Class
 
 		yield return Native
 			? new ArgPointer { Name = "self", IsSelf = true }
-			: new ArgUInt { Name = native ? "m_ObjectId" : "self", IsSelf = true };
-	}
-
-	public List<Class> Children { get; set; }
-
-	public bool DerivesFrom( Class c )
-	{
-		return c == this || (BaseClass != null && BaseClass.DerivesFrom( c ));
+			: new ArgScalar( "uint", "unsigned int" ) { Name = native ? "m_ObjectId" : "self", IsSelf = true };
 	}
 
 	public IEnumerable<Class> BaseClasses

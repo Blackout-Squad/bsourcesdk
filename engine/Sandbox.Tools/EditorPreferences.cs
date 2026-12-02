@@ -35,6 +35,13 @@ public static class EditorPreferences
 		set => ConVarSystem.SetValue( "hotload_fast", value.ToString(), true );
 	}
 
+	[Description( "Automatically assign a Prop component to all models placed on scene. Works only if model has a valid collider." )]
+	public static bool PlaceModelsAsProp
+	{
+		get => EditorCookie.Get( "PlaceModelsAsProp", true );
+		set => EditorCookie.Set( "PlaceModelsAsProp", value );
+	}
+
 	public enum NotificationLevel
 	{
 		ShowAlways,
@@ -214,6 +221,15 @@ public static class EditorPreferences
 	{
 		get => EditorCookie.Get( "SceneView.BackfaceSelection", true );
 		set => EditorCookie.Set( "SceneView.BackfaceSelection", value );
+	}
+
+	/// <summary>Use Hammer's vertex-based partial selection instead of requiring complete object containment.</summary>
+	[Title( "Object Box Select Intersections" )]
+	[Description( "Select mesh/model objects with at least one vertex inside the box. Other components require their oriented bounds to fit inside." )]
+	public static bool BoxSelectIntersecting
+	{
+		get => EditorCookie.Get( "SceneView.BoxSelectIntersecting", false );
+		set => EditorCookie.Set( "SceneView.BoxSelectIntersecting", value );
 	}
 
 	/// <summary>

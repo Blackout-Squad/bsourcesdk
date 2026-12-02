@@ -34,6 +34,8 @@ partial class SoundHandle
 		source.ReverbAmount = Reverb;
 		source.Distance = Distance;
 		source.Falloff = Falloff;
+		source.FalloffMode = FalloffMode;
+		source.MinDistance = MinDistance;
 		source.Update( Transform );
 	}
 
@@ -106,6 +108,9 @@ partial class SoundHandle
 			{
 				src = new DirectSoundModel();
 				_acousticModels[listener] = src;
+
+				// Prime occlusion on creation so it doesn't start at full volume. Fires once per source.
+				SoundSimulationSystem.Get( scene )?.PrimeNewModel( this, listener, src );
 			}
 
 			UpdateAcousticModel( src );
@@ -141,8 +146,6 @@ partial class SoundHandle
 			_binauralEffects = default;
 		}
 
-		Audio.MixingThread.QueueReverbDisposal( _reverb );
-		_reverb = null;
 		SourceRoom = default;
 	}
 }

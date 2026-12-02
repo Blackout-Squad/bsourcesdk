@@ -113,7 +113,11 @@ public sealed class ModelHitboxes : Component, Component.ExecuteInEditor
 
 			anim.TryGetBoneTransform( hb.Bone, out var tx );
 
-			var body = new PhysicsBody( system.PhysicsWorld );
+			var body = system.PhysicsWorld.CreateBody( new PhysicsBodySettings
+			{
+				Position = tx.Position,
+				Rotation = tx.Rotation
+			} );
 			PhysicsShape shape = null;
 
 			var hitbox = new Hitbox( Target ?? GameObject, hb.Bone, hb.Tags, body );
@@ -139,6 +143,15 @@ public sealed class ModelHitboxes : Component, Component.ExecuteInEditor
 				shape.Tags.SetFrom( GameObject.Tags );
 				hitbox.Bounds = box;
 			}
+			else if ( hb.Shape is HitboxSet.Hull hull )
+			{
+				var points = new Vector3[hull.Points.Count];
+				for ( int i = 0; i < points.Length; i++ )
+					points[i] = hull.Points[i] * tx.Scale;
+
+				shape = body.AddHullShape( Vector3.Zero, Rotation.Identity, points );
+				hitbox.Bounds = BBox.FromPoints( points );
+			}
 
 			if ( shape is not null )
 			{
@@ -146,7 +159,6 @@ public sealed class ModelHitboxes : Component, Component.ExecuteInEditor
 				shape.Tags.SetFrom( GameObject.Tags );
 				shape.BoneIndex = hb.Bone.Index;
 
-				body.Transform = tx.WithScale( 1 );
 				body.Component = this;
 
 				AddHitbox( hitbox );

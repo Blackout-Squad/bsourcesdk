@@ -1,4 +1,6 @@
 ﻿using Sandbox.Engine;
+using Sandbox.Modals;
+using System;
 
 namespace Sandbox;
 
@@ -9,11 +11,26 @@ public static partial class MenuUtility
 	/// For example, we might join a lobby instead of loading the game, or we might open the launcher.
 	/// </summary>
 	public static void OpenGame( string ident, bool allowLaunchOverride = true, Dictionary<string, string> gameSettings = null )
+		=> _ = OpenGameInternalAsync( ident, allowLaunchOverride, gameSettings, solo: false, default );
+
+	/// <summary>
+	/// Open a game and keep the caller's launch active until loading completes.
+	/// </summary>
+	public static Task OpenGameAsync( string ident, string map, Dictionary<string, string> gameSettings, bool solo, CancellationToken token )
+	{
+		token.ThrowIfCancellationRequested();
+		LaunchArguments.Map = string.IsNullOrWhiteSpace( map ) ? null : map;
+		return OpenGameInternalAsync( ident, LaunchArguments.Map is null, gameSettings, solo, token );
+	}
+
+	static Task OpenGameInternalAsync( string ident, bool allowLaunchOverride, Dictionary<string, string> gameSettings,
+		bool solo, CancellationToken token )
 	{
 		CloseAllModals();
+		Api.Activity.GameRequested( new( "menu", ident ), replace: false );
 
-		if ( gameSettings is not null ) LaunchArguments.GameSettings = gameSettings;
-		_ = LoadAsync( ident, allowLaunchOverride );
+		if ( gameSettings is not null ) LaunchArguments.SetTrustedGameSettings( gameSettings );
+		return LoadAsync( ident, allowLaunchOverride, ct: token, solo: solo );
 	}
 
 	/// <summary>
@@ -22,50 +39,163 @@ public static partial class MenuUtility
 	public static void OpenGameWithMap( string gameident, string mapName, Dictionary<string, string> gameSettings = null )
 	{
 		LaunchArguments.Map = mapName;
-		if ( gameSettings is not null ) LaunchArguments.GameSettings = gameSettings;
+		if ( gameSettings is not null ) LaunchArguments.SetTrustedGameSettings( gameSettings );
 
 		OpenGame( gameident, false );
 	}
 
-	static async Task LoadAsync( string ident, bool allowLaunchOverride, CancellationToken ct = default )
+	/// <summary>
+	/// Searching for a Quick Play session or joining someone else's game.
+	/// </summary>
+	public static bool IsJoining => Networking.IsJoining || _isJoiningLobby;
+
+	/// <summary>
+	/// Load a game onto its menu scene. It starts when it changes scene. Returns false without loading while
+	/// <see cref="IsJoining"/>, since loading would leave the session being joined. Leaves the modals to the caller,
+	/// which might want to keep a notice up, such as why a join failed.
+	/// </summary>
+	public static async Task<bool> OpenGameMenu( string ident )
+	{
+		if ( IsJoining )
+		{
+			Log.Info( $"Not opening {ident}'s menu while joining a game" );
+			return false;
+		}
+
+		Api.Activity.GameRequested( new( "menu", ident ), replace: false );
+
+		await LoadAsync( ident, false, GameLoadingFlags.Menu );
+		return true;
+	}
+
+	static async Task LoadAsync( string ident, bool allowLaunchOverride, GameLoadingFlags extraFlags = default, CancellationToken ct = default, bool solo = false )
 	{
 		ThreadSafe.AssertIsMainThread();
 		LoadingScreen.IsVisible = true;
 		LoadingScreen.Media = null;
 		LoadingScreen.Title = null;
 
-		var flags = GameLoadingFlags.Host | GameLoadingFlags.Reload;
+		var flags = GameLoadingFlags.Host | GameLoadingFlags.Reload | extraFlags;
 		if ( Application.IsEditor ) flags |= GameLoadingFlags.Developer; // todo - is the package we're loading a local package
 
-		await IGameInstanceDll.Current.LoadGamePackageAsync( ident, flags, ct );
+		await IGameInstanceDll.Current.LoadGamePackageAsync( ident, flags, ct, solo );
 	}
 
 	static bool _isJoiningLobby;
+	static CancellationTokenSource _gameLaunch;
+	static PartyRoom _launchParty;
+	static int? _launchOwnerRevision;
+
+	/// <summary>
+	/// A menu launch, join or load is already in progress.
+	/// </summary>
+	public static bool IsGameLaunchInProgress => _gameLaunch is not null || IsJoining || LoadingScreen.IsVisible;
+
+	/// <summary>
+	/// Run a menu launch once, through any setup and lobby search. Cancel it if the
+	/// player backs out or their party changes.
+	/// </summary>
+	public static Task RunGameLaunch( Func<CancellationToken, Task> launch ) => RunGameLaunch( launch, requirePartyLeader: true );
+
+	static async Task RunGameLaunch( Func<CancellationToken, Task> launch, bool requirePartyLeader )
+	{
+		ThreadSafe.AssertIsMainThread();
+		if ( IsGameLaunchInProgress ) return;
+		if ( requirePartyLeader && PartyRoom.Current?.Owner.IsMe == false ) return;
+
+		using var cancellation = new CancellationTokenSource();
+		_gameLaunch = cancellation;
+		_launchParty = PartyRoom.Current;
+		_launchOwnerRevision = _launchParty?.Owner.IsMe == true ? _launchParty.OwnerRevision : null;
+
+		try
+		{
+			await launch( cancellation.Token );
+			cancellation.Token.ThrowIfCancellationRequested();
+		}
+		catch ( OperationCanceledException ) when ( cancellation.IsCancellationRequested )
+		{
+			if ( !Networking.IsJoining ) LoadingScreen.IsVisible = false;
+		}
+		catch ( Exception e )
+		{
+			Log.Error( e, "Menu launch failed" );
+			if ( !Networking.IsJoining ) LoadingScreen.IsVisible = false;
+			IModalSystem.Current?.Notice( "#menu.games.couldn_t_start_game", e.Message, "error" );
+		}
+		finally
+		{
+			_gameLaunch = null;
+			_launchParty = null;
+		}
+	}
+
+	internal static void CheckGameLaunchAuthority()
+	{
+		if ( _gameLaunch is not { IsCancellationRequested: false } launch ) return;
+		var party = PartyRoom.Current;
+
+		// A member's direct join only changes authority if that member becomes the leader.
+		var authorityChanged = _launchOwnerRevision is { } revision
+			? party?.OwnerRevision != revision
+			: party?.Owner.IsMe == true;
+		if ( _launchParty != party || authorityChanged )
+			launch.Cancel();
+	}
 
 	/// <summary>
 	/// Try to join any lobby for this game.
 	/// </summary>
-	public static async Task<bool> TryJoinLobby( string ident )
+	public static Task<bool> TryJoinLobby( string ident ) => TryJoinLobby( ident, default );
+
+	/// <summary>
+	/// Search for a lobby and join it for a cancellable menu launch.
+	/// </summary>
+	public static async Task<bool> TryJoinLobby( string ident, CancellationToken token )
 	{
 		if ( _isJoiningLobby )
 			return false;
+		CheckGameLaunchAuthority();
+		token.ThrowIfCancellationRequested();
 
 		using var scope = Networking.MatchmakingScope();
+
+		// What the search found and where it ended up, so an empty or failed search can be told apart
+		// from a join. Without a join the caller usually starts its own server.
+		var report = new Api.Events.EventRecord( "quickplay" );
+		report.SetValue( "ident", ident );
+		report.StartTimer( "ms" );
+		var tried = 0;
+		int? joinedMembers = null;
+		Api.Activity.GameRequested( new( "quickplay", ident ), replace: false );
+		var activity = Api.Activity.PendingRequest;
 
 		try
 		{
 			_isJoiningLobby = true;
 
+			// Leave the game we're in before looking, the loading screen stays up for the search
+			if ( Game.InGame )
+			{
+				IGameInstanceDll.Current.CloseGame();
+				LoadingScreen.IsVisible = true;
+			}
+
 			Log.Info( "Searching for games.." );
-			var lobbies = await Networking.QueryLobbies( ident );
+			var lobbies = await Networking.QueryLobbies( ident, token ).WaitAsync( token );
+			CheckGameLaunchAuthority();
+			token.ThrowIfCancellationRequested();
 			Log.Info( $"..found {lobbies.Count} available matches" );
+
+			report.SetValue( "found", lobbies.Count );
+			report.SetValue( "open", lobbies.Count( x => !x.IsFull ) );
 
 			var orderedLobbies = lobbies.OrderBy( lobby => lobby.ContainsFriends )
 				.ThenByDescending( lobby => lobby.Members );
 
 			foreach ( var lobby in orderedLobbies )
 			{
-				if ( lobby.IsFull ) continue;
+				if ( lobby.IsFull || lobby.IsPasswordProtected ) continue;
 
 				// We might be in a game now
 				if ( Game.InGame ) return false;
@@ -73,8 +203,13 @@ public static partial class MenuUtility
 				Log.Info( $"Attempting to join available lobby {lobby.LobbyId}" );
 
 				// Try to join this one
-				if ( await Networking.TryConnectSteamId( lobby.LobbyId ) )
+				tried++;
+				var joined = await Networking.TryConnectSteamId( lobby.LobbyId, 30, token );
+				CheckGameLaunchAuthority();
+				token.ThrowIfCancellationRequested();
+				if ( joined )
 				{
+					joinedMembers = lobby.Members;
 					CloseAllModals();
 					return true;
 				}
@@ -82,9 +217,20 @@ public static partial class MenuUtility
 
 			return false;
 		}
+		catch
+		{
+			Api.Activity.CancelRequest( activity );
+			throw;
+		}
 		finally
 		{
 			_isJoiningLobby = false;
+
+			report.FinishTimer( "ms" );
+			report.SetValue( "tried", tried );
+			report.SetValue( "joined", joinedMembers is not null );
+			if ( joinedMembers is { } members ) report.SetValue( "members", members );
+			report.Submit();
 		}
 	}
 }

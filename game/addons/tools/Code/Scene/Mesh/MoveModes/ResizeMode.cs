@@ -5,7 +5,7 @@ namespace Editor.MeshEditor;
 /// Resize everything in the selection using box resize handles.
 /// </summary>
 [Title( "Resize" )]
-[Icon( "device_hub" )]
+[Icon( "meshtools/move_modes/resize.png" )]
 [Alias( "mesh.resize.mode" )]
 [Order( 4 )]
 public sealed class ResizeMode : MoveMode
@@ -17,7 +17,7 @@ public sealed class ResizeMode : MoveMode
 	public override void OnBegin( SelectionTool tool )
 	{
 		_basis = tool.CalculateSelectionBasis();
-		_startBox = tool.GlobalSpace ? tool.CalculateSelectionBounds() : tool.CalculateLocalBounds();
+		_startBox = tool.GlobalSpace && _basis == Rotation.Identity ? tool.CalculateSelectionBounds() : tool.CalculateLocalBounds();
 		_box = _startBox;
 	}
 
@@ -30,18 +30,19 @@ public sealed class ResizeMode : MoveMode
 			Gizmo.Hitbox.DepthBias = 0.01f;
 			Gizmo.Hitbox.CanInteract = CanUseGizmo;
 
-			if ( !Gizmo.Control.BoundingBox( "resize", _box, out var outBox, out _, out var resizeAxis ) )
-				return;
-
-			_box = outBox;
-
-			if ( snapTarget.HasValue )
-				ApplyVertexSnap( ref _box, resizeAxis, _basis.Inverse * snapTarget.Value );
-
-			tool.StartDrag();
-			ResizeBBox( tool, _startBox, _box, _basis );
-			tool.UpdateDrag();
-			tool.Pivot = tool.CalculateSelectionOrigin();
+			if ( Gizmo.Control.UpdateBoundingBox( "resize", _box, out var outBox, out _, out var resizeAxis ) )
+			{
+				_box = outBox;
+				if ( snapTarget.HasValue )
+					ApplyVertexSnap( ref _box, resizeAxis, _basis.Inverse * snapTarget.Value );
+				if ( tool.DragStarted || _box != _startBox )
+				{
+					tool.StartDrag();
+					ResizeBBox( tool, _startBox, _box, _basis );
+					tool.UpdateDrag();
+				}
+			}
+			Gizmo.Draw.BoundingBox( "resize", _box );
 		}
 	}
 
@@ -61,7 +62,7 @@ public sealed class ResizeMode : MoveMode
 		}
 
 		var nearbyVertex = tool.MeshTrace.GetClosestVertex( 50 );
-		if ( nearbyVertex.IsValid() && Vector3.DistanceBetween( nearbyVertex.PositionWorld, tool.Pivot ) > 5f )
+		if ( nearbyVertex.IsValid() && Vector3.DistanceBetween( nearbyVertex.PositionWorld, tool.Pivot.Position ) > 5f )
 			DrawVertexIndicator( "VertexNearby", nearbyVertex.PositionWorld, gizmoSize, Color.Red );
 
 		return null;
@@ -70,7 +71,9 @@ public sealed class ResizeMode : MoveMode
 	static void DrawVertexIndicator( string name, Vector3 position, float gizmoSize, Color color, bool drawSprite = false )
 	{
 		var cameraDistance = Gizmo.Camera.Position.Distance( position );
-		var scaledGizmo = gizmoSize * (cameraDistance / 50.0f).Clamp( 0.1f, 4.0f );
+		var scaledGizmo = Gizmo.Camera.Ortho
+			? SceneEditorExtensions.GetGizmoSize( position, gizmoSize * 8 )
+			: gizmoSize * (cameraDistance / 50.0f).Clamp( 0.1f, 4.0f );
 
 		using ( Gizmo.Scope( name ) )
 		{

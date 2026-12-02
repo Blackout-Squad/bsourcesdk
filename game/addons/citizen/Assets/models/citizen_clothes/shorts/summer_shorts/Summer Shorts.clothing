@@ -21,6 +21,7 @@
   "SlotsUnder": "LeftThigh, RightThigh",
   "SlotsOver": 0,
   "HideBody": "Legs",
+  "DeformationMode": "Normal",
   "AllowTintSelect": false,
   "TintSelection": {
     "blend": "Linear",
@@ -35,8 +36,9 @@
   "TintDefault": 0.5,
   "SteamItemDefinitionId": null,
   "Icon": {
-    "Path": "models/citizen_clothes/shorts/summer_shorts/summer shorts.clothing.png",
+    "Path": "models/citizen_clothes/shorts/summer_shorts/summer shorts.clothing.vtex",
     "Mode": "Chest",
+    "UsePositionOffset": false,
     "PositionOffset": "100,0,-17"
   },
   "__references": [],
