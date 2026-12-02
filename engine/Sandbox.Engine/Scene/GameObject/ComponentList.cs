@@ -246,7 +246,6 @@ public class ComponentList
 		using var batch = CallbackBatch.Batch();
 
 		// TypeLibrary caches a compiled parameterless factory, much cheaper than Activator.CreateInstance
-		// BlowoutTeamSoft: non-component game systems are created directly
 		var t = type.IsAssignableTo( typeof( Component ) )
 			? GlobalContext.Current.TypeLibrary?.GetType( type )?.Create<Component>() ?? (Component)Activator.CreateInstance( type )
 			: (IBlowoutGameSystem)Activator.CreateInstance( type );
@@ -505,8 +504,8 @@ public class ComponentList
 			{
 				var component = _list[i];
 				if ( component is null ) continue;
-				if ( enabledOnly && !component.Active ) continue;
-				if ( disabledOnly && component.Active ) continue;
+				if ( enabledOnly && !component.IsActive ) continue;
+				if ( disabledOnly && component.IsActive ) continue;
 
 				if ( component is T c )
 				{
@@ -605,7 +604,7 @@ public class ComponentList
 				var component = _list[i];
 				if ( component is null ) continue;
 
-				if ( component is T target && component.Active )
+				if ( component is T target && component.IsActive )
 				{
 					using var cpu = profiling ? ProfileCallbackScopes.ForType( component.GetType(), Sandbox.Scene.EventScopeName<T>.Value ).Start() : default;
 					action.Invoke( target, state );
@@ -641,7 +640,7 @@ public class ComponentList
 				var component = _list[i];
 				if ( component is null ) continue;
 
-				if ( component is T target && component.Active )
+				if ( component is T target && component.IsActive )
 				{
 					action.Invoke( target, ref state );
 				}
@@ -771,9 +770,6 @@ public class ComponentList
 	/// </summary>
 	internal Component this[int index] => _internalList[index] as Component;
 
-	/// <summary>
-	/// BlowoutTeamSoft: the game system at this index - a <see cref="Component"/> or any other <see cref="IBlowoutGameSystem"/>.
-	/// </summary>
 	internal IBlowoutGameSystem GameSystemAt( int index ) => _internalList[index];
 
 	public void ForEach<T>( string name, bool includeDisabled, Action<T> action )

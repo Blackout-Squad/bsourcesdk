@@ -35,6 +35,9 @@
 	<ItemGroup>
 		<ProjectReference Include="..\..\Sandbox.AppSystem\Sandbox.AppSystem.csproj" Private="false" />
 		<ProjectReference Include="..\..\Sandbox.Engine\Sandbox.Engine.csproj" Private="false" />
+		<ProjectReference Include="..\..\BlowoutTeamSoft\Engine\BlowoutTeamSoft.Engine.csproj" Private="false" />
+		<ProjectReference Include="..\..\BlowoutTeamSoft\Configuration.Serializer\BlowoutTeamSoft.Configuration.Serializer.csproj" Private="false" />
+		<ProjectReference Include="..\..\Microsoft.AspNetCore.Components\Microsoft.AspNetCore.Components.csproj" Private="false" />
 		<ProjectReference Include="..\..\Sandbox.SceneRenderer\Sandbox.SceneRenderer.csproj" Private="false" />
 		<ProjectReference Include="..\..\Sandbox.Filesystem\Sandbox.Filesystem.csproj" Private="false" />
 		<ProjectReference Include="..\..\Sandbox.Reflection\Sandbox.Reflection.csproj" Private="false" />

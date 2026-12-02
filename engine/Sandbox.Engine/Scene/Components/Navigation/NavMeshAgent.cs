@@ -401,25 +401,17 @@ public sealed class NavMeshAgent : Component, IBlowoutAiNavigationAgent
 	/// </summary>
 	public Vector3 GetLookAhead( float distance ) => agentInternal?.GetLookAhead( distance ) ?? WorldPosition;
 
-	#region BlowoutTeamSoft IBlowoutAiNavigationAgent
-
-	/// <summary>BlowoutTeamSoft: set the velocity directly.</summary>
 	public void Move( System.Numerics.Vector3 velocity ) => Velocity = velocity;
 
-	/// <summary>BlowoutTeamSoft: teleport the simulated agent.</summary>
 	public void Warp( System.Numerics.Vector3 position ) => SetAgentPosition( position );
 
-	/// <summary>BlowoutTeamSoft: not supported by the s&amp;box agent, rotation follows the desired velocity.</summary>
 	float IBlowoutAiNavigationAgent.AngularSpeed => throw new NotImplementedException();
 
-	/// <summary>BlowoutTeamSoft: maps to <see cref="MaxSpeed"/>.</summary>
 	float IBlowoutAiNavigationAgent.Speed { get => MaxSpeed; set => MaxSpeed = value; }
 
 	System.Numerics.Vector3 IBlowoutAiNavigationAgent.Velocity => Velocity;
 
 	System.Numerics.Vector3 IBlowoutAiNavigationAgent.WorldPosition => WorldPosition;
-
-	#endregion
 
 	protected override void DrawGizmos()
 	{

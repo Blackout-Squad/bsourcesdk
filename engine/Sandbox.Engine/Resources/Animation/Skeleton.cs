@@ -75,7 +75,7 @@ public sealed class Skeleton : Resource, IDisposable
 	public static Task<Skeleton> LoadAsync( string filename )
 	{
 		ThreadSafe.AssertIsMainThread();
-		return ResourceLibrary.LoadAsync<Skeleton>( FixPath( filename ) );
+		return ResourceLibrary.LoadAsync<Skeleton>( FixPath( filename ) ).AsTask();
 	}
 
 	public void Dispose()

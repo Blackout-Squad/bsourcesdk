@@ -140,11 +140,11 @@ partial class TrackBinder
 			{
 				cmp.Destroy();
 			}
-			else
+			else if ( cmp is IValid validTarget )
 			{
 				visitedTracks.Add( match );
 
-				BindCreatedTarget( Get( match ), cmp, createdTargets );
+				BindCreatedTarget( Get( match ), validTarget, createdTargets );
 			}
 		}
 	}

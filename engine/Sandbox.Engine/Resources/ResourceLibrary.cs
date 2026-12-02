@@ -273,6 +273,8 @@ public partial class ResourceSystem
 			resource?.Destroy();
 		}
 
+		ClearBlowoutAssets();
+
 		GuidIndex.Clear();
 		WeakGuidIndex.Clear();
 
@@ -358,13 +360,12 @@ public partial class ResourceSystem
 
 		return null;
 	}
-
-	/// <summary>
-	/// BlowoutTeamSoft: get a cached engine asset of any type by its file path.
-	/// </summary>
 	internal IBlowoutEngineAsset Get( string filepath )
 	{
-		return Get( typeof( IBlowoutEngineAsset ), ResourceId.FromPath( filepath ) );
+		if ( Get( typeof( IBlowoutEngineAsset ), ResourceId.FromPath( filepath ) ) is { } resource )
+			return resource;
+
+		return TryGetBlowoutAsset<IBlowoutEngineAsset>( Resource.FixPath( filepath ).FastHash64(), out var asset ) ? asset : null;
 	}
 
 	/// <summary>
@@ -392,6 +393,9 @@ public partial class ResourceSystem
 
 		if ( WeakIndexLong.TryGetValue( idLong, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) && weakResource is T weakTarget )
 			return weakTarget;
+
+		if ( TryGetBlowoutAsset<T>( idLong, out var blowoutAsset ) )
+			return blowoutAsset;
 
 		return default;
 	}
@@ -479,14 +483,14 @@ public partial class ResourceSystem
 			return (IReadOnlyList<T>)cached.Items;
 
 		// Threads racing to build the same list build equal ones, so the last one stored wins
-		IReadOnlyList<T> items = Array.AsReadOnly( ResourceIndex.Values.OfType<T>().Distinct().ToArray() );
+		IReadOnlyList<T> items = Array.AsReadOnly( AllStrongAssets().OfType<T>().Distinct().ToArray() );
 		_allByType[typeof( T )] = (version, items);
 		return items;
 	}
 
 	public IEnumerable<IBlowoutEngineAsset> GetAll()
 	{
-		return ResourceIndex.Values.Distinct();
+		return AllStrongAssets().Distinct();
 	}
 
 	/// <summary>
@@ -499,7 +503,7 @@ public partial class ResourceSystem
 	{
 		filepath = filepath.Replace( '\\', '/' );
 		if ( !filepath.EndsWith( "/" ) ) filepath += "/";
-		return ResourceIndex.Values.OfType<T>().Distinct().Where( x =>
+		return AllStrongAssets().OfType<T>().Distinct().Where( x =>
 		{
 			if ( x.AssetPath.StartsWith( filepath ) )
 			{
@@ -514,7 +518,7 @@ public partial class ResourceSystem
 	{
 		filepath = filepath.Replace( '\\', '/' );
 		if ( !filepath.EndsWith( "/" ) ) filepath += "/";
-		return ResourceIndex.Values.Distinct().Where( x =>
+		return AllStrongAssets().Distinct().Where( x =>
 		{
 			if ( x.AssetPath.StartsWith( filepath ) )
 			{
@@ -932,10 +936,8 @@ public static class ResourceLibrary
 		return Resource.LoadNative( type, path ) is T nativeTarget ? nativeTarget : default;
 	}
 
-	/// <summary>
-	/// BlowoutTeamSoft: load a resource by its file path, synchronously.
-	/// </summary>
-	public static T Load<T>( string path ) where T : IBlowoutEngineAsset
+	public static T Load<T>( string path ) 
+		where T : IBlowoutEngineAsset
 	{
 		var type = typeof( T );
 		if ( Game.Resources.TryLoadUncompiledResource( type, path, FileSystem.Mounted, out var uncompiled ) )

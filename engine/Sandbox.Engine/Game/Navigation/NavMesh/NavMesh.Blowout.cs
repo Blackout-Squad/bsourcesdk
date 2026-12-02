@@ -4,9 +4,6 @@ using System;
 
 namespace Sandbox.Navigation;
 
-/// <summary>
-/// BlowoutTeamSoft: <see cref="IBlowoutAiNavigation"/> on top of the s&amp;box navmesh.
-/// </summary>
 public partial class NavMesh : IBlowoutAiNavigation
 {
 	public System.Numerics.Vector3[] CalculatePath( IBlowoutAiNavigationAgent agent, System.Numerics.Vector3 destination, out BlowoutNavigationPathStatus pathStatus )
@@ -43,7 +40,6 @@ public partial class NavMesh : IBlowoutAiNavigation
 
 		var path = CalculatePath( new CalculatePathRequest()
 		{
-			// Only s&box agents carry navmesh filters, anything else uses the navmesh defaults
 			Agent = agent as NavMeshAgent,
 			Start = agent.WorldPosition,
 			Target = destination,

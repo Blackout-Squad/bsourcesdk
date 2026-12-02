@@ -30,8 +30,7 @@ internal sealed class EditorSplashScreen : PanelWindow
 			CanClose = false;
 			ResizeBorder = 0;
 
-			// BlowoutTeamSoft: our splash artwork is the default, it stands on its own like a project's custom one
-			using var image = LoadCustomSplashImage() ?? LoadImage( "/core/tools/images/blow_splash_screen.png" );
+			using var image = LoadCoreSplash() ?? LoadImage( "/core/tools/images/blow_splash_screen.png" );
 			using var backdrop = image is null ? LoadImage( "/core/materials/startup_backdrop_color.png" ) : null;
 			BackgroundImage = (image ?? backdrop).ToTexture();
 			var artwork = image ?? backdrop;
@@ -106,10 +105,7 @@ internal sealed class EditorSplashScreen : PanelWindow
 		}
 	}
 
-	/// <summary>
-	/// Load the project's optional blow_splash_screen.png (or splash_screen.png). The project isn't mounted yet.
-	/// </summary>
-	static Bitmap LoadCustomSplashImage()
+	static Bitmap LoadCoreSplash()
 	{
 		var projectPath = Sandbox.Utility.CommandLine.GetSwitch( "-project", "" ).TrimQuoted();
 		if ( !string.IsNullOrEmpty( projectPath ) )

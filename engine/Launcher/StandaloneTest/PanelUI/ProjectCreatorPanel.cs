@@ -233,7 +233,6 @@ class ProjectCreatorPanel : Panel
 			ProjectTemplateFiles.Copy( _selected.Path, projectPath, config.Ident, config.Title );
 		}
 
-		// BlowoutTeamSoft: new projects are written as .bxproj (xml)
 		var configPath = Path.Combine( projectPath, $"{config.Ident}.bxproj" );
 		File.WriteAllText( configPath, config.ToXml() );
 

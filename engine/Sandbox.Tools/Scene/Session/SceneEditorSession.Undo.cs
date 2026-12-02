@@ -1029,7 +1029,6 @@ internal sealed class SceneUndoSnapshot : IDisposable
 						compRef.Resolve( _session.Scene )?.Destroy();
 					}
 
-					// BlowoutTeamSoft: delete destroyed game systems
 					foreach ( var sysRef in destroyedGameSystemRefs )
 					{
 						sysRef.Resolve( _session.Scene )?.Destroy();
@@ -1088,7 +1087,6 @@ internal sealed class SceneUndoSnapshot : IDisposable
 			// A full hierarchy restore can already have removed these newly created components.
 			foreach ( var component in createdComponents )
 				_session.Scene.Directory.FindComponentByGuid( component.ComponentId )?.Destroy();
-			// BlowoutTeamSoft: and game systems
 			foreach ( var system in createdGameSystems ?? [] )
 				system.Resolve( _session.Scene )?.Destroy();
 			foreach ( var gameObject in createdObjects )

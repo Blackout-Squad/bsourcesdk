@@ -229,7 +229,6 @@ public static class BlowoutGraphicsExtensions
 					return BlowoutGraphicsFormat.R32_UInt;
 
 				case ImageFormat.D16:
-				case ImageFormat.D16_SHADOW:
 					return BlowoutGraphicsFormat.D16_UNorm;
 
 				case ImageFormat.D24X8:

@@ -13,7 +13,7 @@ public class PhysicsCollider : Collider, IHasPhysicsDescription
 	private PhysicsGroupDescription _physics;
 
 	[Property]
-	public PhysicsGroupDescription Physics
+	public new PhysicsGroupDescription Physics
 	{
 		get => _physics;
 		set

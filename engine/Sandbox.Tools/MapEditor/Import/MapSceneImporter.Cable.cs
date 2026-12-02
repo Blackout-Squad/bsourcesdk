@@ -78,7 +78,7 @@ static partial class MapSceneImporter
 		var mesh = new PolygonMesh();
 		bool horizontal = cable.Get( "textureOrientation", 0 ) == 0;
 		var texture = render && material is { IsError: false } && !string.IsNullOrEmpty( cable.Get<string>( "materialName", null ) )
-			? material.Attributes.GetTexture( "RepresentativeTexture" ) : null;
+			? material.Attributes.GetTexture( "RepresentativeTexture" ) as Texture : null;
 		int dimension = texture is { IsValid: true } ? (horizontal ? texture.Width : texture.Height) : 512;
 		float texelsPerUnit = 1.0f / cable.Get( "textureScale", 0.25f );
 		float pathOffset = cable.Get( "textureOffsetAlongPath", 0f );

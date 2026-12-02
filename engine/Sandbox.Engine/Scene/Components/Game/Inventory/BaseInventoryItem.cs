@@ -70,7 +70,7 @@ public partial class BaseInventoryItem : Component, Component.IPressable
 	/// <summary>
 	/// True when this is the active (deployed) item in its inventory.
 	/// </summary>
-	public bool IsActive => Inventory?.ActiveItem == this;
+	public new bool IsActive => Inventory?.ActiveItem == this;
 
 	//
 	// Overridable behaviour. These are protected so they can't be invoked by arbitrary game code -

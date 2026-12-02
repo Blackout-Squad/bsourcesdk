@@ -345,7 +345,6 @@ public partial class Asset
 		{
 			var context = new ResourcePublishContext();
 
-			// BlowoutTeamSoft: only s&box resources configure publishing
 			if ( asset.LoadResource() is not Resource resource )
 				return context;
 

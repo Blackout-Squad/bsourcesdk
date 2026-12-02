@@ -250,7 +250,7 @@ public partial class GameObject
 public abstract partial class Component
 {
 	/// <summary>
-	/// <see cref="Serialize"/> for network options, written instead of built. False when it isn't sent.
+	/// <see cref="Serialize(GameObject.SerializeOptions)"/> for network options, written instead of built. False when it isn't sent.
 	/// </summary>
 	internal bool WriteNetworkJson( NetworkJson.Writers writers, GameObject.SerializeOptions options )
 	{

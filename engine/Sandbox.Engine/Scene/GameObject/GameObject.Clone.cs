@@ -142,13 +142,11 @@ public partial class GameObject
 		var componentCount = original.Components.Count;
 		for ( int i = 0; i < componentCount; i++ )
 		{
-			// BlowoutTeamSoft: walk every game system, not just components
 			var originalSystem = original.Components.GameSystemAt( i );
 			if ( originalSystem is null ) continue;
 
 			if ( originalSystem.SystemMode.HasFlag( BlowoutTeamSoft.Engine.Enums.BlowoutSystemMode.NotClonable ) ) continue;
 
-			// Non-component game systems clone through their own hook
 			if ( originalSystem is not Component originalComponent )
 			{
 				var clonedSystem = Components.Create( originalSystem.GetType(), originalSystem.IsExecuting );

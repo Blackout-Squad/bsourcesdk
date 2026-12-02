@@ -38,10 +38,6 @@ public sealed class ProfileScope
 		return Begin( label );
 	}
 
-	/// <summary>
-	/// BlowoutTeamSoft: begin a scope as a raw token, for profilers that can't hold the <see cref="Instance"/> ref struct.
-	/// End it with <see cref="EndRaw"/> on the same thread. Zero means nothing was recorded.
-	/// </summary>
 	internal ulong BeginRaw()
 	{
 		if ( !Profiler.ScopesActive ) return 0;

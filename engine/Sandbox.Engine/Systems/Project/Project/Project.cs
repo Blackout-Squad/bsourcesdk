@@ -187,7 +187,6 @@ public sealed partial class Project
 
 		if ( !IsConfigFilePath( path ) )
 		{
-			// BlowoutTeamSoft: prefer the .bxproj, fall back to the legacy .sbproj
 			var xproj = System.IO.Path.Combine( path, ".bxproj" );
 			path = File.Exists( xproj ) ? xproj : System.IO.Path.Combine( path, ".sbproj" );
 		}
@@ -493,7 +492,7 @@ public sealed partial class Project
 		if ( All.Contains( this ) && !CanRegisterIdent( Config ) )
 			(Config.Org, Config.Ident) = savedIdent;
 
-		// BlowoutTeamSoft: .bxproj is stored as xml, legacy .sbproj as json.
+		// raveenv21: .bxproj is stored as xml, sbox (for us its legacy) .sbproj as json.
 		var content = ConfigFilePath.EndsWith( ".bxproj" ) ? Config.ToXml() : Config.ToJson();
 
 		// Check if we need to do this first..

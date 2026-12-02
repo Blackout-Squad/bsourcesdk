@@ -83,7 +83,7 @@ public sealed partial class ModelDeformer : VolumeComponent, Component.ExecuteIn
 	/// <summary>
 	/// Whether this volume can change any vertices.
 	/// </summary>
-	internal bool IsActive => Weight != 0 && (Operation switch
+	internal new bool IsActive => Weight != 0 && (Operation switch
 	{
 		OperationType.Transform => Translation != Vector3.Zero || RotationOffset != Angles.Zero || ScaleFactor != Vector3.One,
 		OperationType.SquashStretch => StretchRatio != 1,

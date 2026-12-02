@@ -146,7 +146,7 @@ public abstract partial class Resource : BlowoutEngineObject, IValid, IJsonConve
 	/// Registers in the WeakIndex so the resource can be found by ResourceId for networking,
 	/// without preventing garbage collection.
 	/// This is intended for runtime/native resources only. Disk-based resources (GameResource)
-	/// should use <see cref="ResourceSystem.Register"/> instead.
+	/// should use <see cref="ResourceSystem.Register(Resource)"/> instead.
 	/// </summary>
 	internal void RegisterWeakResourceId( string resourcePath, Guid? guid = null )
 	{

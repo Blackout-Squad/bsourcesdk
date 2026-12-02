@@ -29,7 +29,7 @@ public partial class Doo
 
 			if ( Type == TargetType.GameObject )
 			{
-				return GameObjectValue?.Components.Get( type, FindMode );
+				return GameObjectValue?.Components.Get( type, FindMode ) as Component;
 			}
 
 			if ( Type == TargetType.Variable )
@@ -37,7 +37,7 @@ public partial class Doo
 				var target = ctx.Engine.GetVariable( ctx, VariableName );
 
 				if ( target is GameObject go && go.IsValid() )
-					return go.Components.Get( type, FindMode );
+					return go.Components.Get( type, FindMode ) as Component;
 
 				if ( target is Component c && c.IsValid() )
 					return c;

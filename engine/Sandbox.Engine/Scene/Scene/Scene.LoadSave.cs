@@ -562,7 +562,7 @@ public partial class Scene : GameObject
 				// Is this slow?
 				if ( !JsonNode.DeepEquals( currentJson, compareJson ) )
 				{
-					propertiesToSerialize ??= new Dictionary<string, object>();
+					propertiesToSerialize ??= new SortedDictionary<string, object>( StringComparer.Ordinal );
 					propertiesToSerialize[field.Name] = currentValue;
 				}
 			}

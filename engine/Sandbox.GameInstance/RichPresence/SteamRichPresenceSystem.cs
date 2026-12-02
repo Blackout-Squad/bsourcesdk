@@ -16,7 +16,7 @@ internal sealed class SteamRichPresenceSystem : IRichPresenceSystem
 		if ( _values.TryGetValue( key, out var oldValue ) && oldValue == value )
 			return;
 
-		// BlowoutTeamSoft: Steam may not be running
+		// raveenv21 [Blackout Team]: Steam may not be running.
 		if ( !SteamNative.Friends.IsAvailable() )
 			return;
 

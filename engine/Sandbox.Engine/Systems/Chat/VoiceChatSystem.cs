@@ -47,7 +47,7 @@ internal sealed class VoiceChatSystem : GameObjectSystem<VoiceChatSystem>
 	/// <summary>
 	/// The player hasn't turned voice chat off.
 	/// </summary>
-	private bool IsActive => !Scene.IsEditor && Preferences.VoiceEnabled;
+	private new bool IsActive => !Scene.IsEditor && Preferences.VoiceEnabled;
 
 	/// <summary>
 	/// Once the scene has a <see cref="Voice"/>, enabled or not, nobody talks to everyone

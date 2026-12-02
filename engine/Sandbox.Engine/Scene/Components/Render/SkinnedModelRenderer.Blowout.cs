@@ -14,6 +14,8 @@ using System.Numerics;
 using System.Text;
 using System.Threading;
 
+#pragma warning disable CS0618
+
 namespace Sandbox;
 
 public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysicsAnimator

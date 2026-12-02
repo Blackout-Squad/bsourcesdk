@@ -1,7 +1,7 @@
 using NativeEngine;
 using Sandbox.Rendering;
 using System.Runtime.InteropServices;
-using IntVector3 = global::Vector3Int;
+using IntVector3 = global::Sandbox.Vector3Int;
 
 namespace Sandbox.SceneRenderer.Native;
 

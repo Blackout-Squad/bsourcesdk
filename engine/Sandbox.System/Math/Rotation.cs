@@ -692,7 +692,7 @@ public struct Rotation : System.IEquatable<Rotation>, IParsable<Rotation>, IInte
 		return AlmostEqualCore( _quat, r._quat, delta ) || AlmostEqualCore( _quat, -r._quat, delta );
 	}
 
-	private static bool AlmostEqualCore( in Quaternion a, in Quaternion b, float delta )
+	private static bool AlmostEqualCore( in System.Numerics.Quaternion a, in System.Numerics.Quaternion b, float delta )
 	{
 		return a.X.AlmostEqual( b.X, delta )
 			&& a.Y.AlmostEqual( b.Y, delta )

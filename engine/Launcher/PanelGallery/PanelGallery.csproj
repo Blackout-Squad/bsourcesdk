@@ -19,7 +19,7 @@
 		<PreserveCompilationContext>false</PreserveCompilationContext>
 		<GenerateRuntimeConfigDevFile>false</GenerateRuntimeConfigDevFile>
 		<StartupObject>Sandbox.Program</StartupObject>
-		<ApplicationIcon>panelgallery.ico</ApplicationIcon>
+		<ApplicationIcon Condition="Exists('panelgallery.ico')">panelgallery.ico</ApplicationIcon>
 		<ProduceReferenceAssembly>False</ProduceReferenceAssembly>
 		<DebugType>embedded</DebugType>
 		<TreatWarningsAsErrors>True</TreatWarningsAsErrors>
@@ -64,6 +64,9 @@
 		<ProjectReference Include="..\..\Sandbox.Compiling\Sandbox.Compiling.csproj" Private="false"/>
 		<ProjectReference Include="..\..\Sandbox.Reflection\Sandbox.Reflection.csproj" Private="false"/>
 		<ProjectReference Include="..\..\Sandbox.Engine\Sandbox.Engine.csproj"  Private="false"/>
+		<!-- BlowoutTeamSoft: engine types implement Blowout interfaces; transitive references are disabled here -->
+		<ProjectReference Include="..\..\BlowoutTeamSoft\Engine\BlowoutTeamSoft.Engine.csproj" Private="false" />
+		<ProjectReference Include="..\..\BlowoutTeamSoft\Configuration.Serializer\BlowoutTeamSoft.Configuration.Serializer.csproj" Private="false" />
 		<ProjectReference Include="..\..\Sandbox.Filesystem\Sandbox.Filesystem.csproj" Private="false" />
 		<ProjectReference Include="..\..\Sandbox.Tools\Sandbox.Tools.csproj" Private="false" />
 		<ProjectReference Include="..\..\Sandbox.System\Sandbox.System.csproj" Private="false" />

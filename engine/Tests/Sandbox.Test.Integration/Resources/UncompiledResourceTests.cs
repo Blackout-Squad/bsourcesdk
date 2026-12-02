@@ -94,11 +94,11 @@ public partial class UncompiledResourceTests
 		Assert.AreEqual( "plain source", resource.Text );
 		Assert.AreEqual( 15, resource.ByteCount );
 		Assert.AreSame( resource, Resource.Load( typeof( TestSource ), "hello.rawtest" ) );
-		Assert.AreSame( resource, AsyncPump.RunSynchronously( () => ResourceLibrary.LoadAsync<Resource>( "hello.rawtest" ) ) );
+		Assert.AreSame( resource, AsyncPump.RunSynchronously( () => ResourceLibrary.LoadAsync<Resource>( "hello.rawtest" ).AsTask() ) );
 		Assert.AreEqual( 1, resource.Loads );
 		Assert.IsNull( Resource.Load( typeof( SoundFile ), "hello.rawtest" ) );
 		Assert.IsNull( Resource.Load( typeof( TestSource ), "hello.rawtest_c" ) );
-		Assert.IsNull( AsyncPump.RunSynchronously( () => ResourceLibrary.LoadAsync<TestSource>( "hello.rawtest_c" ) ) );
+		Assert.IsNull( AsyncPump.RunSynchronously( () => ResourceLibrary.LoadAsync<TestSource>( "hello.rawtest_c" ).AsTask() ) );
 		Assert.IsFalse( files.FileExists( "hello.rawtest_c" ) );
 	}
 
@@ -131,7 +131,7 @@ public partial class UncompiledResourceTests
 	public void AsyncLoadsUncachedSource()
 	{
 		files.WriteAllText( "async.rawtest", "async source" );
-		var resource = AsyncPump.RunSynchronously( () => ResourceLibrary.LoadAsync<TestSource>( "async.rawtest" ) );
+		var resource = AsyncPump.RunSynchronously( () => ResourceLibrary.LoadAsync<TestSource>( "async.rawtest" ).AsTask() );
 		Assert.IsNotNull( resource );
 		Assert.AreEqual( "async source", resource.Text );
 		Assert.AreSame( resource, ResourceLibrary.Get<TestSource>( "async.rawtest" ) );

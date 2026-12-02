@@ -24,19 +24,19 @@ public sealed partial class PhysicsBody : IBlowoutPhysicsBody
 
 	public bool IsExecuting { get => Component.IsExecuting; set => Component.IsExecuting = value; }
 
-	public bool IsActive => _component.IsActive;
+	public bool IsActive => Component.IsActive;
 
-	public bool IsAliveSystem => _component.IsValid;
+	public bool IsAliveSystem => Component.IsValid;
 
 	public BlowoutSystemMode SystemMode { get => Component.SystemMode; set => Component.SystemMode = value; }
 
-	public BlowoutEngineObject Native => _component.Native;
+	public BlowoutEngineObject Native => Component.Native;
 
-	public Guid Id => _component.Id;
+	public Guid Id => Component.Id;
 
-	public BlowoutEngineGameObject SystemGameObject => _component.SystemGameObject;
+	public BlowoutEngineGameObject SystemGameObject => Component.SystemGameObject;
 
-	IBlowoutTransform IBlowoutPhysicsBody.Transform => _component.Transform;
+	IBlowoutTransform IBlowoutPhysicsBody.Transform => Component.Transform;
 
 	System.Numerics.Vector3 IBlowoutPhysicsBody.MassCenter
 	{
@@ -107,20 +107,20 @@ public sealed partial class PhysicsBody : IBlowoutPhysicsBody
 
 		Vector3 impulse = direction * impulseStrength;
 
-		native.ApplyLinearImpulse( impulse );
+		ApplyImpulse( impulse );
 	}
 
 	public void Destroy() =>
-		_component.Destroy();
+		Component.Destroy();
 
 	public void ForceChangeId( Guid id, bool isRefresh = false ) =>
-		_component.ForceChangeId( id, isRefresh );
+		Component.ForceChangeId( id, isRefresh );
 
 	public System.Numerics.Vector3 GetVelocityAtPoint( System.Numerics.Vector3 point ) =>
 		GetVelocityAtPoint( new Sandbox.Vector3( point.X, point.Y, point.Z ) );
 
 	public object InstallParentClone( IBlowoutGameSystem gameSystem ) =>
-		((IBlowoutGameSystem)_component).InstallParentClone( gameSystem );
+		((IBlowoutGameSystem)Component).InstallParentClone( gameSystem );
 
 	public void PhysicsAwake()
 	{

@@ -1,18 +1,25 @@
 @echo off
 
-if not exist ".\engine\BlowoutTeamSoft\Compilation.Module\bin\BCompiler.exe" dotnet build .\engine\BlowoutTeamSoft\Compilation.Module\BlowoutTeamSoft.Compilation.Module.csproj --configuration Blowout_Source2_Debug 
+if not exist ".\engine\BlowoutTeamSoft\Compilation.Module\bin\BCompiler.exe" dotnet build .\engine\BlowoutTeamSoft\Compilation.Module\BlowoutTeamSoft.Compilation.Module.csproj --configuration Blowout_Source2_Debug
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: build BCompiler & exit /b 1 )
 
 .\engine\BlowoutTeamSoft\Compilation.Module\bin\BCompiler.exe precompile
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: BCompiler precompile & exit /b 1 )
 
-REM .\engine\BlowoutTeamSoft\Compilation.Module\bin\BCompiler.exe compile_abi --compile-filter "BlowoutTeamSoft.*" --out-directory "BlowoutABIInterop" --expose-errors true --out-pack-pattern "<rs:rust_sdk;cs:csharp_sdk>" --compilation-mode Force
 .\engine\BlowoutTeamSoft\Compilation.Module\bin\BCompiler.exe compile_abi --compile-filter "BlowoutTeamSoft.*" --out-directory ".\engine\BlowoutTeamSoft\Sdk\GeneratedNative"
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: BCompiler compile_abi & exit /b 1 )
 
-REM For the time being, we will leave an indication only of the 'BlowoutTeamSoft.*' projects and assemblies. The features of the compiler are currently not used in the Sandbox. For quick compilation, we are currently using BlowoutTeamSoft.
 .\engine\BlowoutTeamSoft\Compilation.Module\bin\BCompiler.exe compilation --compile-filter "BlowoutTeamSoft.*" --compile-abi false --out-directory "BGenerated" --rel-proj-src true --expose-errors true
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: BCompiler compilation & exit /b 1 )
 
 dotnet run --project .\engine\Tools\SboxBuild\SboxBuild.csproj -- build --config Developer
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: SboxBuild build - managed engine & exit /b 1 )
 
 .\engine\BlowoutTeamSoft\Compilation.Module\bin\BCompiler.exe post_compilation --compile-filter "BlowoutTeamSoft.*" --root-directory "game/bin/managed" --compile-method "target-dir"
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: BCompiler post_compilation & exit /b 1 )
 
 dotnet run --project .\engine\Tools\SboxBuild\SboxBuild.csproj -- build-shaders
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: SboxBuild build-shaders & exit /b 1 )
+
 dotnet run --project .\engine\Tools\SboxBuild\SboxBuild.csproj -- build-content
+if errorlevel 1 ( echo. & echo Bootstrap failed at step: SboxBuild build-content & exit /b 1 )

@@ -15,9 +15,6 @@ internal static class ProjectTemplateFiles
 	/// </summary>
 	internal const string ConfigFileName = "$ident.sbproj";
 
-	/// <summary>
-	/// BlowoutTeamSoft: the template's XML (.bxproj) project file, also read for its settings rather than copied.
-	/// </summary>
 	internal const string XConfigFileName = "$ident.bxproj";
 
 	/// <summary>

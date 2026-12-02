@@ -200,10 +200,6 @@ public class ProjectConfig : IBlowoutXProjectInfo
 	[DataMember]
 	public Dictionary<string, object> Metadata { get; set; } = new();
 
-	/// <summary>
-	/// BlowoutTeamSoft: DataContractSerializer (.bxproj) skips constructors and initializers, restore the defaults
-	/// of anything the file didn't have.
-	/// </summary>
 	[OnDeserialized]
 	private void OnXmlDeserialized( StreamingContext context )
 	{

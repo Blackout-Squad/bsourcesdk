@@ -75,7 +75,7 @@ public sealed partial class Clip : Resource, IDisposable
 	public static Task<Clip> LoadAsync( string filename )
 	{
 		ThreadSafe.AssertIsMainThread();
-		return ResourceLibrary.LoadAsync<Clip>( FixPath( filename ) );
+		return ResourceLibrary.LoadAsync<Clip>( FixPath( filename ) ).AsTask();
 	}
 
 	public void Dispose()

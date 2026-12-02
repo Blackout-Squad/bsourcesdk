@@ -353,9 +353,6 @@ internal static class ContentCloudAssets
 		return info.Exists && info.Length == size && info.LastWriteTimeUtc.Ticks == writeTime ? writeTime : null;
 	}
 
-	/// <summary>
-	/// BlowoutTeamSoft: a project config as json - .bxproj files are xml, so convert them first.
-	/// </summary>
 	static JsonDocument ReadProjectConfigJson( string path )
 	{
 		if ( !path.EndsWith( ".bxproj", StringComparison.OrdinalIgnoreCase ) )

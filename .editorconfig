@@ -447,3 +447,4 @@ dotnet_diagnostic.RS2008.severity = suggestion
 dotnet_diagnostic.CA2000.severity = error
 # Ugh... but trying to enforce this on textures is a lost cause
 dotnet_code_quality.CA2000.excluded_symbol_names = Texture
+dotnet_code_quality.CA2000.excluded_type_names_with_derived_types = T:Sandbox.Rendering.CommandList|T:Sandbox.SkinnedModelRenderer|T:Sandbox.Audio.AudioProcessor

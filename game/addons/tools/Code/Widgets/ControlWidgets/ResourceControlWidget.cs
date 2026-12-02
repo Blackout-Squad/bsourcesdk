@@ -231,7 +231,6 @@ public class ResourceControlWidget : ControlWidget
 	{
 		if ( engineAsset is null ) return null;
 
-		// BlowoutTeamSoft: non s&box assets are found by their path
 		if ( engineAsset is not Resource resource )
 			return string.IsNullOrEmpty( engineAsset.AssetPath ) ? null : AssetSystem.FindByPath( engineAsset.AssetPath );
 

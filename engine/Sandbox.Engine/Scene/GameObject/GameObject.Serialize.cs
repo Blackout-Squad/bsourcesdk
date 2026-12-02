@@ -512,9 +512,6 @@ public partial class GameObject
 
 		if ( node[JsonKeys.Components] is JsonArray componentArray )
 		{
-			// Track which existing components we process so we can destroy any that disappeared,
-			// keeping an unchanged refresh allocation-free.
-			// BlowoutTeamSoft: snapshot every game system, not just components
 			BlowoutTeamSoft.Engine.Interfaces.IBlowoutGameSystem[] existing = null;
 			int existingCount = 0;
 			Component[] processed = null;

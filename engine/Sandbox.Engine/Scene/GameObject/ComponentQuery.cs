@@ -116,7 +116,6 @@ internal readonly struct ComponentQuery<T> : IEnumerable<T>
 							var components = _node.Components;
 							while ( _component < components.Count )
 							{
-								// BlowoutTeamSoft: walk every game system, not just components, same as GetAll<T>
 								var component = components.GameSystemAt( _component++ );
 								if ( component is null ) continue;
 

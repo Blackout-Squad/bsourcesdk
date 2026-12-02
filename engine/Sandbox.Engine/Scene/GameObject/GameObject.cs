@@ -47,8 +47,6 @@ public partial class GameObject : BlowoutEngineGameObject, IJsonConvert, ICompon
 		}
 	}
 
-	public override bool IsStatic { get; set; }
-
 	/// <summary>
 	/// The GameObject's name is usually used for debugging, and for finding it in the scene.
 	/// </summary>

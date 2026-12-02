@@ -1036,8 +1036,6 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 		Api.Activity.GameRequested( new( "console", gameIdent ), replace: false );
 
-		// Local automation can launch a project directly, just like a dedicated server.
-		// BlowoutTeamSoft: both .bxproj and legacy .sbproj
 		if ( (Application.IsDedicatedServer || Sandbox.Utility.CommandLine.HasSwitch( "-mcp" ))
 			&& Project.IsConfigFilePath( gameIdent ) )
 		{
@@ -1076,7 +1074,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 		// PreJIT the methods in these dlls on background threads to avoid stalls during gameplay
 		_ = Sandbox.ReflectionUtility.PreJITAsync( typeof( GameInstanceDll ).Assembly );
-		_ = Sandbox.ReflectionUtility.PreJITAsync("BlowoutTeamSoft.Engine");
+		_ = Sandbox.ReflectionUtility.PreJITAsync( typeof( BlowoutTeamSoft.Engine.BlowoutEngine ).Assembly );
 		_ = Sandbox.ReflectionUtility.PreJITAsync( typeof( Vector3 ).Assembly );
 		_ = Sandbox.ReflectionUtility.PreJITAsync( typeof( Bootstrap ).Assembly );
 	}

@@ -133,7 +133,7 @@ public class SerializationTests
 				{
 					Assert.AreEqual( go.Serialize( o )?.ToJsonString(), Written( go, o ), $"{go}" );
 
-					foreach ( var component in go.Components.GetAll() )
+					foreach ( var component in go.Components.GetAll().OfType<Component>() )
 						Assert.AreEqual( component.Serialize( o )?.ToJsonString(), Written( component, o ), $"{component}" );
 				}
 			}

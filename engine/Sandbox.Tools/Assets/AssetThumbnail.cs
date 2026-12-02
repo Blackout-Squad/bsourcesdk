@@ -220,7 +220,6 @@ static class AssetThumbnail
 		// Keep editor overrides and custom previews ahead of the resource's default thumbnail.
 		{
 			var resource = asset.LoadResource();
-			// BlowoutTeamSoft: resources are IBlowoutEngineAsset here
 			using var bitmap = resource?.RenderThumbnail( 256, 256 ) as Bitmap;
 			if ( bitmap != null )
 			{

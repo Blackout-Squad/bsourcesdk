@@ -163,6 +163,18 @@ public sealed partial class RenderTarget
 		source.Loaned = false;
 	}
 
+
+	internal static void Flush()
+	{
+		lock ( _lock )
+		{
+			foreach ( var entry in All )
+			{
+				entry.Loaned = false;
+			}
+		}
+	}
+
 	/// <summary>
 	/// Called at the end of the frame. At this point none of the render targets that were loaned out
 	/// should be being used, so we can put them all back in the pool.

@@ -184,7 +184,6 @@ internal sealed class Options
 
 	static string SingleProjectIn( string directory )
 	{
-		// BlowoutTeamSoft: prefer .bxproj, fall back to legacy .sbproj
 		var projects = Directory.GetFiles( directory, "*.bxproj" );
 		if ( projects.Length == 0 )
 			projects = Directory.GetFiles( directory, "*.sbproj" );

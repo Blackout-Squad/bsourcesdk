@@ -12,7 +12,6 @@ internal static partial class Rules
 		"Sandbox.Mounting/*",
 		"Microsoft.AspNetCore.Components/*", // this is our fake razor assembly
 
-		// BlowoutTeamSoft engine API, available to game code
 		"BlowoutTeamSoft.Engine/*",
 		"BlowoutTeamSoft.Configuration.Serializer/*",
 

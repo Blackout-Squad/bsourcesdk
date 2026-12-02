@@ -125,7 +125,6 @@ public class LinkedGameObjectBuilder
 	{
 		if ( !gameObject.IsValid() || !gameObject.Enabled ) return;
 
-		// BlowoutTeamSoft: the list holds game systems, only components are linked
 		foreach ( var component in gameObject.Components.GetAll() )
 		{
 			if ( component is Component c && c.Active )

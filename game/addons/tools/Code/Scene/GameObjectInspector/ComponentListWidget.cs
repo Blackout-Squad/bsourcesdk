@@ -183,7 +183,6 @@ public class ComponentListWidget : Widget
 
 		var editable = !system.SystemMode.HasFlag( BlowoutSystemMode.EditorReadonly );
 
-		// BlowoutTeamSoft: reset, ordering, clipboard and prefab actions only apply to components
 		if ( system is Component component )
 		{
 			if ( editable )

@@ -3,7 +3,7 @@ using static Sandbox.Component;
 
 internal sealed class FreeCamGameObjectSystem : GameObjectSystem<FreeCamGameObjectSystem>, ISceneStage
 {
-	public bool IsActive { get; set; }
+	public new bool IsActive { get; set; }
 
 	Vector3 position;
 	Vector3 smoothPosition;

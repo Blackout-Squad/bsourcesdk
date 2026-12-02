@@ -4,10 +4,6 @@ namespace Facepunch.Steps;
 
 internal class BuildManaged( bool clean = false )
 {
-	/// <summary>
-	/// BlowoutTeamSoft: everything managed is built in this configuration. BlowoutTeamSoft.Engine only targets
-	/// Source 2 (BLOWOUT_SOURCE2, BLOWOUT_OBJECT_GUID, output to game/bin/managed) in the Blowout_Source2_* configurations.
-	/// </summary>
 	const string BlowoutConfiguration = "Blowout_Source2_Release";
 
 	internal ExitCode Run() => BuildDisplay.Run( "Build managed code", () =>

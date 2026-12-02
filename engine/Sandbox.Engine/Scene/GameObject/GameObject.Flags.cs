@@ -126,7 +126,7 @@ public partial class GameObject
 	/// make static optimizations. Children inherit this via <see cref="GameObjectFlags.Static"/>
 	/// on any ancestor.
 	/// </summary>
-	public bool IsStatic
+	public override bool IsStatic
 	{
 		get => HasFlagOrParent( GameObjectFlags.Static );
 		set => Flags = Flags.WithFlag( GameObjectFlags.Static, value );

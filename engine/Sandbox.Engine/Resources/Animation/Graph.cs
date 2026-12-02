@@ -67,7 +67,7 @@ public sealed class Graph : Resource, IDisposable
 	public static Task<Graph> LoadAsync( string filename )
 	{
 		ThreadSafe.AssertIsMainThread();
-		return ResourceLibrary.LoadAsync<Graph>( FixPath( filename ) );
+		return ResourceLibrary.LoadAsync<Graph>( FixPath( filename ) ).AsTask();
 	}
 
 	internal override void OnMounted( string path )

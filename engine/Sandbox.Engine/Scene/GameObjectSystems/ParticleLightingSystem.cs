@@ -132,7 +132,7 @@ internal sealed class ParticleLightingSystem : GameObjectSystem<ParticleLighting
 
 		foreach ( var (camera, f) in froxels )
 		{
-			if ( f.Count == default ) continue;
+			if ( f.Count == default( Vector3Int ) ) continue;
 
 			var near = MathF.Max( camera.ZNear, 0.0001f );
 			var far = MathF.Max( camera.ZFar, near + 0.01f );

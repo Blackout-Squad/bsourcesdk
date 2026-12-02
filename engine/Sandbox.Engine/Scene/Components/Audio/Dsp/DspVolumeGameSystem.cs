@@ -32,7 +32,7 @@ sealed class DspVolumeGameSystem : GameObjectSystem<DspVolumeGameSystem>
 	readonly HashSet<Key> _active = [];
 	readonly List<Key> _finished = [];
 
-	internal static bool IsActive { get; private set; }
+	internal static new bool IsActive { get; private set; }
 
 	void Update()
 	{
