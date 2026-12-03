@@ -186,6 +186,10 @@ public class ProjectConfig : IBlowoutXProjectInfo
 	[DataMember]
 	public bool IsStandaloneOnly { get; set; }
 
+	[Hide]
+	[DataMember]
+	public ProjectBackendLanguages Backend { get; set; } = ProjectBackendLanguages.CSharp;
+
 	/// <summary>
 	/// Shared preferences for agent instructions and local editor automation.
 	/// </summary>

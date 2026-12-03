@@ -470,6 +470,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			// orphaned action should take care of it.
 			using ( disconnect ? Networking.DisconnectScope() : null )
 			{
+				Project.UnloadRustGame();
 				gameInstance.Shutdown();
 				gameInstance = null;
 				IGameInstance.Current = null;
@@ -870,6 +871,9 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			gameInstance = newInstance;
 			newInstance = default;
 
+			// BlowoutTeamSoft: initialize the game's Rust code before its startup scene opens
+			Project.LoadRustGame();
+
 			//
 			// Boot up
 			//
@@ -938,7 +942,13 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 		NativeErrorReporter.SetTag( "game", null );
 		NativeErrorReporter.SetTag( "map", null );
 
-		if ( gameInstance == instance ) gameInstance = null;
+		if ( gameInstance == instance )
+		{
+			// BlowoutTeamSoft: the game instance can also close itself
+			Project.UnloadRustGame();
+			gameInstance = null;
+		}
+
 		if ( IGameInstance.Current == instance ) IGameInstance.Current = null;
 	}
 

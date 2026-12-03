@@ -1,9 +1,14 @@
-﻿namespace Editor.ProjectSettingPages;
+﻿using Sandbox.DataModel;
+
+namespace Editor.ProjectSettingPages;
 
 [Title( "Compiler Setup" ), Icon( "code" )]
 internal sealed class CompilerCategory : ProjectSettingsWindow.Category
 {
 	Compiler.Configuration configuration;
+
+	[Title( "Backend Languages" )]
+	public Sandbox.DataModel.ProjectBackendLanguages Backend { get; set; }
 
 	public string DefineConstants
 	{
@@ -80,7 +85,21 @@ internal sealed class CompilerCategory : ProjectSettingsWindow.Category
 
 		configuration.Clean();
 
+		Backend = project.Config.Backend.Effective();
+
 		var so = this.GetSerialized();
+
+		{
+			var sheet = new ControlSheet();
+			sheet.AddRow( so.GetProperty( nameof( Backend ) ) );
+
+			BodyLayout.Add( sheet );
+		}
+
+		BodyLayout.Add( new InformationBox( "<b>C#</b> compiles the project's Code folder. <b>Rust</b> builds every Cargo crate in the project with cargo " +
+			"and loads it through the Blowout Rust SDK. Select both to use both." ) );
+
+		BodyLayout.AddSpacingCell( 8 );
 
 		{
 			var sheet = new ControlSheet();
@@ -126,6 +145,7 @@ internal sealed class CompilerCategory : ProjectSettingsWindow.Category
 	public override void OnSave()
 	{
 		Project.Config.SetMeta( "Compiler", configuration );
+		Project.Config.Backend = Backend.Effective();
 		EditorUtility.Projects.GenerateSolution();
 
 		base.OnSave();
