@@ -1,3 +1,4 @@
+using Sandbox.DataModel;
 using Microsoft.CodeAnalysis;
 using System.IO;
 using System.Text.Json.Serialization;
@@ -30,7 +31,7 @@ public partial class Project
 	int lastCompilerHash;
 
 	// anything that means we need to re-create the compiler and recompile should be here
-	int CompilerHash => HashCode.Combine( Active, Current == this, Json.SerializeAsObject( Config.GetCompileSettings() ).ToJsonString(), Config.IsStandaloneOnly, Config.Org, Config.Ident, Config.Type, string.Join( ";", PackageReferences().Concat( EditorPackageReferences() ).Select( x => x.FullIdent ) ) );
+	int CompilerHash => HashCode.Combine( Active, Current == this, Json.SerializeAsObject( Config.GetCompileSettings() ).ToJsonString(), (Config.IsStandaloneOnly, Config.Backend.Effective()), Config.Org, Config.Ident, Config.Type, string.Join( ";", PackageReferences().Concat( EditorPackageReferences() ).Select( x => x.FullIdent ) ) );
 
 	/// <summary>
 	/// Set by tools that override compile settings (such as ProjectBuild forcing Release mode)
@@ -116,7 +117,7 @@ public partial class Project
 		if ( !Active )
 			return;
 
-		if ( HasCodePath() )
+		if ( HasCodePath() && Config.Backend.UsesCSharp() )
 		{
 			var compilerSettings = Config.GetCompileSettings();
 			if ( IsRetailGameClient && Config.Type is ("game" or "menu" or "library" or "addon" or "mount") )
@@ -455,7 +456,11 @@ public partial class Project
 
 		CompileGroup.AllowFastHotload = HotloadManager.hotload_fast;
 
-		return await CompileGroup.BuildAsync();
+		var success = await CompileGroup.BuildAsync();
+
+		success &= await BuildRustAsync();
+
+		return success;
 	}
 
 	internal static IEnumerable<Microsoft.CodeAnalysis.Diagnostic> GetCompileDiagnostics()
