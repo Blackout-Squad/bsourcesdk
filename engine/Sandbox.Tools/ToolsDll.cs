@@ -88,6 +88,8 @@ internal class ToolsDll : IToolsDll
 		EditorTypeLibrary.AddAssembly( typeof( EngineLoop ).Assembly, false );
 		EditorTypeLibrary.AddAssembly( typeof( Facepunch.ActionGraphs.ActionGraph ).Assembly, false );
 		EditorTypeLibrary.AddAssembly( typeof( Mounting.BaseGameMount ).Assembly, false );
+		EditorTypeLibrary.AddAssembly( typeof( BlowoutTeamSoft.Engine.BlowoutEngine ).Assembly, false );
+		EditorTypeLibrary.AddBlowoutGameSystems();
 
 		Sandbox.Internal.TypeLibrary.Editor = EditorTypeLibrary;
 	}

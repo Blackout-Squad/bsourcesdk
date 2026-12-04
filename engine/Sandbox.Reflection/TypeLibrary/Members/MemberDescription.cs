@@ -215,6 +215,8 @@ public class MemberDescription : ISourceLineProvider, IMemberNameProvider, ITitl
 			attrList.Add( attr as Attribute );
 		}
 
+		attrList = Sandbox.Internal.TypeLibrary.GetBlowoutMemberAttributes( member, attrList );
+
 		Tags = tags?.ToArray() ?? Array.Empty<string>();
 		Attributes = attrList?.ToArray() ?? Array.Empty<Attribute>();
 	}

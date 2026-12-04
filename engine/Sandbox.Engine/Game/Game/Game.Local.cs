@@ -33,6 +33,7 @@ public static partial class Game
 		typeLibrary.AddAssembly( typeof( EngineLoop ).Assembly, false );
 		typeLibrary.AddAssembly( typeof( Facepunch.ActionGraphs.ActionGraph ).Assembly, false );
 		typeLibrary.AddAssembly( typeof( Mounting.BaseGameMount ).Assembly, false );
+		typeLibrary.AddBlowoutGameSystems();
 		Mounting.Directory.AddTypesTo( typeLibrary );
 
 		if ( !context.HasNodeLibrary )

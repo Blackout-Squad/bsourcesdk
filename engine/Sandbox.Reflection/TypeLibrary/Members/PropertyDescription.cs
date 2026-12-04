@@ -39,6 +39,7 @@ public sealed class PropertyDescription : MemberDescription
 
 		IsGetMethodPublic = x.GetMethod?.IsPublic ?? false;
 		IsSetMethodPublic = x.SetMethod?.IsPublic ?? false;
+		AllowsNonPublicSetter = Sandbox.Internal.TypeLibrary.IsBlowoutExposedMember( x );
 
 		IsSetMethodInitOnly = x.SetMethod?.ReturnParameter?.GetRequiredCustomModifiers()?.Contains( typeof( System.Runtime.CompilerServices.IsExternalInit ) ) == true;
 
@@ -68,6 +69,8 @@ public sealed class PropertyDescription : MemberDescription
 	/// Whether the setter of this property is public.
 	/// </summary>
 	public bool IsSetMethodPublic { get; private set; }
+
+	internal bool AllowsNonPublicSetter { get; private set; }
 
 	/// <summary>
 	/// Whether the setter of this property is init only.
@@ -101,7 +104,7 @@ public sealed class PropertyDescription : MemberDescription
 			return;
 
 		// If we're an engine type, you can not use a non public setter
-		if ( !IsDeclaredInDynamicAssembly && (!IsSetMethodPublic || IsSetMethodInitOnly) )
+		if ( !IsDeclaredInDynamicAssembly && ((!IsSetMethodPublic && !AllowsNonPublicSetter) || IsSetMethodInitOnly) )
 			return;
 
 		if ( Translation.TryConvert( ref value, PropertyInfo.PropertyType ) )
