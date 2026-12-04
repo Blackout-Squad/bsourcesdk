@@ -458,7 +458,7 @@ public partial class Project
 
 		var success = await CompileGroup.BuildAsync();
 
-		success &= await BuildRustAsync();
+		success &= await BuildLanguageBackendsAsync();
 
 		return success;
 	}

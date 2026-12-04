@@ -110,11 +110,11 @@ public partial class TypeLibrary
 	/// Add types to the library. For an assembly that gains types after it was added, such as the script
 	/// assembly when more scripts load, pass only the new ones: the types already here are left as they are.
 	/// </summary>
-	internal void AddTypes( IEnumerable<Type> incoming, bool isDynamic )
+	internal void AddTypes( IEnumerable<Type> incoming, bool isDynamic, bool isExposed = false )
 	{
 		var types = incoming
 						.Where( x => !x.IsAssignableTo( typeof( Delegate ) ) )
-						.Where( x => isDynamic || ShouldExposeType( x ) )
+						.Where( x => isDynamic || isExposed || ShouldExposeType( x ) )
 						.ToArray();
 
 		PostAddCallbacks = new ConcurrentQueue<Action>();

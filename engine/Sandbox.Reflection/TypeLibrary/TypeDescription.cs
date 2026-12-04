@@ -284,7 +284,7 @@ public sealed class TypeDescription : ISourceLineProvider
 		if ( asmName.StartsWith( "package." ) )
 			return true;
 
-		var isSystemType = !asmName.StartsWith( "Sandbox.", StringComparison.OrdinalIgnoreCase );
+		var isSystemType = !asmName.StartsWith( "Sandbox.", StringComparison.OrdinalIgnoreCase ) && !Sandbox.Internal.TypeLibrary.IsBlowoutEngineAssembly( assembly );
 
 		// If we're not a Sandbox.* assembly, we're either something like System.* or SkiaSharp.* etc.
 		// Only intrinsic types are allowed from these.
@@ -326,6 +326,9 @@ public sealed class TypeDescription : ISourceLineProvider
 			if ( field.IsPublic ) return true;
 			if ( !isSystemType && field.IsFamily ) return true;
 		}
+
+		if ( Sandbox.Internal.TypeLibrary.IsBlowoutExposedMember( member ) )
+			return true;
 
 		return library.ShouldExposePrivateMember?.Invoke( member ) ?? false;
 	}
@@ -472,6 +475,9 @@ public sealed class TypeDescription : ISourceLineProvider
 		var attributes = TargetType.GetCustomAttributes<System.Attribute>( false );
 
 		OwnAttributes.AddRange( attributes );
+
+		OwnAttributes.AddRange( Sandbox.Internal.TypeLibrary.GetBlowoutTypeAttributes( TargetType, OwnAttributes ).ToArray() );
+
 		Attributes.AddRange( OwnAttributes );
 
 		// and any base attributes that we're allowed to inherit

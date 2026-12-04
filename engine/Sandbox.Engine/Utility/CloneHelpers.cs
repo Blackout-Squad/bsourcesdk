@@ -303,7 +303,7 @@ internal sealed class MemberCloner
 		if ( prop.PropertyInfo.SetMethod is null )
 			return false;
 
-		if ( !prop.TypeDescription.IsDynamicAssembly && (!prop.IsSetMethodPublic || prop.IsSetMethodInitOnly) )
+		if ( !prop.TypeDescription.IsDynamicAssembly && ((!prop.IsSetMethodPublic && !prop.AllowsNonPublicSetter) || prop.IsSetMethodInitOnly) )
 			return false;
 
 		return true;
