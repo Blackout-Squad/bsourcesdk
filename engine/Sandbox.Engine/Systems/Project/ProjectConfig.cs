@@ -383,6 +383,13 @@ public class ProjectConfig : IBlowoutXProjectInfo
 
 		compilerSettings.Clean();
 
+		// Opt-in BlowoutTeamSoft modules (bxproj <SdkLibraries>), resolved with their BlowoutTeamSoft dependencies.
+		foreach ( var assemblyName in SdkLibraryResolver.Resolve( SdkLibraries ) )
+		{
+			if ( !compilerSettings.AssemblyReferences.Contains( assemblyName, StringComparer.OrdinalIgnoreCase ) )
+				compilerSettings.AssemblyReferences.Add( assemblyName );
+		}
+
 		return compilerSettings;
 	}
 

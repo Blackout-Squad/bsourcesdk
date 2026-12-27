@@ -13,11 +13,11 @@ public partial class GameObject
 	//	Components.CreateFromAlias<T>(true);
 
 	public override IBlowoutGameSystem AddGameSystem( Type type ) =>
-		Components.Create( type );
+		Components.Create( ResolveBlowoutImplementation( type ) ?? type );
 
 	public override IEnumerable<IBlowoutGameSystem> GetChildGameSystems( Type type, bool isStrict )
 	{
-		var f = FindMode.InChildren;
+		var f = FindMode.InDescendants;
 		if ( !isStrict ) f |= FindMode.Enabled;
 
 		return Components.GetAll( type, f );
@@ -30,7 +30,7 @@ public partial class GameObject
 
 	public override IEnumerable<IBlowoutGameSystem> GetParentGameSystems( Type type, bool isStrict )
 	{
-		var f = FindMode.InParent;
+		var f = FindMode.InAncestors;
 		if ( !isStrict ) f |= FindMode.Enabled;
 
 		return Components.GetAll( type, f );
@@ -48,20 +48,23 @@ public partial class GameObject
 		=>
 		Components.GetAll<T>(FindMode.InSelf);
 
+	const FindMode SelfAndDescendants = FindMode.InSelf | FindMode.InDescendants;
+	const FindMode SelfAndAncestors = FindMode.InSelf | FindMode.InAncestors;
+
 	public override T GetGameSystemInChildren<T>() =>
-		Components.Get<T>(FindMode.InChildren);
+		Components.Get<T>( SelfAndDescendants );
 
 	public override T GetGameSystemInParent<T>() =>
-		Components.Get<T>(FindMode.InParent);
+		Components.Get<T>( SelfAndAncestors );
 
 	public override IEnumerable<T> GetStrictGameSystemsInChildren<T>() =>
-		Components.GetAll<T>(FindMode.EverythingInChildren);
+		Components.GetAll<T>( SelfAndDescendants | FindMode.Enabled | FindMode.Disabled );
 
 	public override IEnumerable<T> GetGameSystemsInChildren<T>() =>
-		Components.GetAll<T>(FindMode.InChildren);
+		Components.GetAll<T>( SelfAndDescendants );
 
 	public override IEnumerable<T> GetGameSystemsInParent<T>() =>
-		Components.GetAll<T>(FindMode.InParent);
+		Components.GetAll<T>( SelfAndAncestors );
 
 	public override BlowoutEngineObject ToEngineObject() =>
 		this;

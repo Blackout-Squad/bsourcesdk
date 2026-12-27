@@ -622,7 +622,7 @@ public partial class GameTransform : IBlowoutTransform
 		RotateAround( Vector3.Zero, BlowoutMath.Euler( x, y, z ) );
 
 	public IBlowoutTransform FindChild( string name ) =>
-		GameObject.Children.Find( x => StringComparer.Ordinal.Equals( name, x.Name ) ).Transform;
+		GameObject.Children.Find( x => StringComparer.Ordinal.Equals( name, x.Name ) )?.Transform;
 
 	/// <summary>
 	/// Disable the proxy temporarily

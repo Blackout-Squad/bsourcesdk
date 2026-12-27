@@ -9,7 +9,7 @@ using System.Text.Json.Serialization;
 
 namespace Sandbox;
 
-public partial class CameraComponent : IBlowoutCamera
+public partial class CameraComponent : IBlowoutCamera, IBlowoutCameraFilter
 {
 	public BlowoutCameraHandle Handle => new BlowoutCameraHandle( Id.Variant );
 
@@ -57,5 +57,25 @@ public partial class CameraComponent : IBlowoutCamera
 		var result = v * size;
 
 		return result;
+	}
+
+	public void SetTagHidden( string tag, bool isHidden )
+	{
+		if ( string.IsNullOrWhiteSpace( tag ) )
+			return;
+
+		if ( isHidden )
+			RenderExcludeTags.Add( tag );
+		else
+			RenderExcludeTags.Remove( tag );
+	}
+
+	public bool IsTagHidden( string tag ) =>
+		!string.IsNullOrWhiteSpace( tag ) && RenderExcludeTags.Has( tag );
+
+	BlowoutTeamSoft.Engine.Render.BlowoutColor IBlowoutCameraFilter.BackgroundColor
+	{
+		get => new BlowoutTeamSoft.Engine.Render.BlowoutColor( BackgroundColor.r, BackgroundColor.g, BackgroundColor.b, BackgroundColor.a );
+		set => BackgroundColor = new Color( value.R, value.G, value.B, value.A );
 	}
 }

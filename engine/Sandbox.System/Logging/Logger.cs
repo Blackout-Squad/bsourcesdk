@@ -284,48 +284,22 @@ public class Logger : IBlowoutLogger
 		throw new BlowoutAssertionErrorException();
 	}
 
-	public void LogFormat( string message, BlowoutLogLevel level, params object[] args )
+	static NLog.LogLevel ToNLogLevel( BlowoutLogLevel level ) => level switch
 	{
-		NLog.LogLevel nlogLevel = level switch
-		{
-			BlowoutLogLevel.Debug => NLog.LogLevel.Debug,
-			BlowoutLogLevel.Info => NLog.LogLevel.Debug,
-			BlowoutLogLevel.Warning => NLog.LogLevel.Warn,
-			BlowoutLogLevel.Error => NLog.LogLevel.Error,
-			BlowoutLogLevel.Fatal => NLog.LogLevel.Fatal,
-			_ => NLog.LogLevel.Off
-		};
+		BlowoutLogLevel.Debug => NLog.LogLevel.Trace,
+		BlowoutLogLevel.Info => NLog.LogLevel.Info,
+		BlowoutLogLevel.Warning => NLog.LogLevel.Warn,
+		BlowoutLogLevel.Error => NLog.LogLevel.Error,
+		BlowoutLogLevel.Fatal => NLog.LogLevel.Error,
+		_ => NLog.LogLevel.Info
+	};
 
-		WriteToTargets( NLog.LogLevel.Trace, null, $"{string.Format( message, args )}" );
-	}
+	public void LogFormat( string message, BlowoutLogLevel level, params object[] args ) =>
+		WriteToTargets( ToNLogLevel( level ), null, $"{string.Format( message, args )}" );
 
-	public void Log( string message, BlowoutLogLevel level )
-	{
-		NLog.LogLevel nlogLevel = level switch
-		{
-			BlowoutLogLevel.Debug => NLog.LogLevel.Debug,
-			BlowoutLogLevel.Info => NLog.LogLevel.Debug,
-			BlowoutLogLevel.Warning => NLog.LogLevel.Warn,
-			BlowoutLogLevel.Error => NLog.LogLevel.Error,
-			BlowoutLogLevel.Fatal => NLog.LogLevel.Fatal,
-			_ => NLog.LogLevel.Off
-		};
+	public void Log( string message, BlowoutLogLevel level ) =>
+		WriteToTargets( ToNLogLevel( level ), null, $"{message}" );
 
-		WriteToTargets( NLog.LogLevel.Trace, null, $"{message}" );
-	}
-
-	public void Log( string message, Exception exception, BlowoutLogLevel level )
-	{
-		NLog.LogLevel nlogLevel = level switch
-		{
-			BlowoutLogLevel.Debug => NLog.LogLevel.Debug,
-			BlowoutLogLevel.Info => NLog.LogLevel.Debug,
-			BlowoutLogLevel.Warning => NLog.LogLevel.Warn,
-			BlowoutLogLevel.Error => NLog.LogLevel.Error,
-			BlowoutLogLevel.Fatal => NLog.LogLevel.Fatal,
-			_ => NLog.LogLevel.Off
-		};
-
-		WriteToTargets( NLog.LogLevel.Trace, exception, $"{message}" );
-	}
+	public void Log( string message, Exception exception, BlowoutLogLevel level ) =>
+		WriteToTargets( ToNLogLevel( level ), exception, $"{message}" );
 }

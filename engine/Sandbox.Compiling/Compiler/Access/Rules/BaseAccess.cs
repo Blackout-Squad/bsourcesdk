@@ -15,6 +15,23 @@ internal static partial class Rules
 		"BlowoutTeamSoft.Engine/*",
 		"BlowoutTeamSoft.Configuration.Serializer/*",
 
+		"BlowoutTeamSoft.Engine.Systems/*",
+		"BlowoutTeamSoft.Engine.GPU/*",
+		"BlowoutTeamSoft.Animator/*",
+		"BlowoutTeamSoft.Physics/*",
+		"BlowoutTeamSoft.Procedural/*",
+		"BlowoutTeamSoft.UI/*",
+		"BlowoutTeamSoft.AI/*",
+		"BlowoutTeamSoft.Audio/*",
+		"BlowoutTeamSoft.Debugger/*",
+		"BlowoutTeamSoft.DependencyInjection/*",
+		"BlowoutTeamSoft.Threading/*",
+		"BlowoutTeamSoft.Configuration/*",
+		"BlowoutTeamSoft.Reflection/*",
+		"BlowoutTeamSoft.Sdk/*",
+		"BlowoutTeamSoft.Source2.Core/*",
+		"BlowoutTeamSoft.BlueRaja/*",
+
 		"System.Private.CoreLib/System.IDisposable*",
 		"System.Private.CoreLib/System.IAsyncDisposable*",
 

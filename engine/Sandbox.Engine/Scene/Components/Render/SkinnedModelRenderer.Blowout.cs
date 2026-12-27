@@ -18,7 +18,7 @@ using System.Threading;
 
 namespace Sandbox;
 
-public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysicsAnimator
+public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysicsAnimator, IBlowoutAnimatorTriggers, IBlowoutBonePoseReader
 {
 	public bool IsPhysicsMode { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
 
@@ -40,8 +40,41 @@ public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysi
 
 	public System.Numerics.Vector3 PivotPosition => throw new NotImplementedException();
 
-	public void ClearIkEffector( string name ) =>
+	bool IsBlowoutGraph2 => UseAnimGraph && Animation.IsValid;
+
+	public void ClearIkEffector( string name )
+	{
+		if ( IsBlowoutGraph2 )
+		{
+			Animation.Parameters.TryUnsetTarget( name );
+			return;
+		}
+
 		ClearIk( name );
+	}
+
+	public bool TryGetBoneWorldPose( string boneName, out System.Numerics.Vector3 position, out System.Numerics.Quaternion rotation )
+	{
+		if ( TryGetBoneTransform( boneName, out var tx ) )
+		{
+			position = tx.Position;
+			rotation = tx.Rotation;
+			return true;
+		}
+
+		position = default;
+		rotation = System.Numerics.Quaternion.Identity;
+		return false;
+	}
+
+	public bool Trigger( string name )
+	{
+		if ( IsBlowoutGraph2 )
+			return Animation.Parameters.TryTrigger( name );
+
+		Set( name, true );
+		return true;
+	}
 
 	public void Dispose()
 	{
@@ -60,7 +93,7 @@ public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysi
 
 	public BlowoutEngineGameObject GetBone( BlowoutBoneType type, BlowoutSide side ) =>
 		default;
-		//GetBoneObject(,)
+	//GetBoneObject(,)
 
 	public BlowoutEngineGameObject GetBone( BlowoutBoneType type )
 	{
@@ -87,7 +120,15 @@ public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysi
 
 	public T GetValue<T>( string value ) where T : struct
 	{
-		throw new NotImplementedException();
+		object result = typeof( T ) switch
+		{
+			var t when t == typeof( bool ) => GetBool( value ),
+			var t when t == typeof( int ) => GetInt( value ),
+			var t when t == typeof( float ) => GetFloat( value ),
+			_ => throw new NotSupportedException( $"Animator values of type {typeof( T ).Name} can't be read on Source 2" )
+		};
+
+		return (T)result;
 	}
 
 	public bool HasValue( Enum value )
@@ -97,13 +138,19 @@ public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysi
 
 	public bool HasValue( string valueName )
 	{
+		if ( IsBlowoutGraph2 )
+			return Animation.Parameters.TryGetKind( valueName, out var kind ) && kind != Sandbox.Animation.GraphValueKind.Unknown;
+
+		if ( string.IsNullOrWhiteSpace( valueName ) || !SceneModel.IsValid() )
+			return false;
+
 		if ( UseAnimGraph )
 		{
-			var param = AnimationGraph.GetParameterFromList( valueName );
-			if ( !param.IsValid || !param.IsNull )
+			if ( AnimationGraph is null )
 				return false;
 
-			return true;
+			var param = AnimationGraph.GetParameterFromList( valueName );
+			return param.IsValid;
 		}
 
 		return SceneModel.CurrentSequence.SequenceNames.Contains( valueName );
@@ -132,7 +179,7 @@ public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysi
 
 	public IEnumerable<IAnimation> QueryAnimations( string name )
 	{
-		
+
 		throw new NotImplementedException();
 	}
 
@@ -146,8 +193,18 @@ public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysi
 		throw new NotImplementedException();
 	}
 
-	public void SetIkEffector( string name, IBlowoutTransform target ) =>
-		SetIk( name, new Transform( target.WorldPosition, target.WorldRotation, target.WorldScale ) );
+	public void SetIkEffector( string name, IBlowoutTransform target )
+	{
+		var world = new Transform( target.WorldPosition, target.WorldRotation, target.WorldScale );
+
+		if ( IsBlowoutGraph2 )
+		{
+			Animation.Parameters.TrySet( name, WorldTransform.ToLocal( world ) );
+			return;
+		}
+
+		SetIk( name, world );
+	}
 
 	public void SetLookDirection( string name, System.Numerics.Vector3 eyeDirectionWorld ) =>
 		SetLookDirection( name, eyeDirectionWorld, 1f );
@@ -157,7 +214,53 @@ public partial class SkinnedModelRenderer : IAnimator, ISkeletonAnimator, IPhysi
 
 	public void SetValue<T>( string valueName, T value )
 	{
-		throw new NotImplementedException();
+		if ( IsBlowoutGraph2 )
+		{
+			var parameters = Animation.Parameters;
+			var isSet = value switch
+			{
+				bool b => parameters.TrySet( valueName, b ),
+				int i => parameters.TrySet( valueName, i ),
+				float f => parameters.TrySet( valueName, f ),
+				string id => parameters.TrySet( valueName, id ),
+				Enum e => parameters.TrySet( valueName, e.ToString() ),
+				System.Numerics.Vector3 v => parameters.TrySet( valueName, (Vector3)v ),
+				Vector3 v => parameters.TrySet( valueName, v ),
+				Transform t => parameters.TrySet( valueName, t ),
+				_ => throw new NotSupportedException( $"Animator values of type {typeof( T ).Name} can't be set on Source 2" )
+			};
+
+			if ( !isSet )
+				Log.Warning( $"{GameObject?.Name}: animation graph has no parameter '{valueName}' of that type" );
+
+			return;
+		}
+
+		switch ( value )
+		{
+			case bool b:
+				Set( valueName, b );
+				break;
+			case int i:
+				Set( valueName, i );
+				break;
+			case float f:
+				Set( valueName, f );
+				break;
+			case string id:
+				Set( valueName, id );
+				break;
+			case Enum e:
+				Set( valueName, e.ToString() );
+				break;
+			case System.Numerics.Vector3 v:
+				Set( valueName, (Vector3)v );
+				break;
+			case Vector3 v:
+				Set( valueName, v );
+				break;
+			default: throw new NotSupportedException( $"Animator values of type {typeof( T ).Name} can't be set on Source 2" );
+		}
 	}
 
 	public void Stop()

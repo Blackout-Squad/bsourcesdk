@@ -60,6 +60,8 @@ public partial class TypeLibrary
 	{
 		log.Trace( "Dispose" );
 
+		StopWatchingBlowoutAssemblies();
+
 		foreach ( var description in typedata.Values )
 		{
 			description.Dispose();
