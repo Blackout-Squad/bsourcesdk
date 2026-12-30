@@ -173,6 +173,8 @@ internal sealed class ProjectSettingsWindow : Window
 
 		AddCategoryToList( typeof( ProjectPage ), "Project" );
 
+		AddCategoryToList( typeof( EngineContentCategory ), "Project" );
+
 		if ( !project.IsTransient && !project.IsReadOnly )
 		{
 			AddCategoryToList( typeof( AICategory ), "AI" );
