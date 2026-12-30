@@ -190,6 +190,24 @@ public class ProjectConfig : IBlowoutXProjectInfo
 	[DataMember]
 	public ProjectBackendLanguages Backend { get; set; } = ProjectBackendLanguages.CSharp;
 
+	public const string LoadBuiltInContentMetaKey = "LoadBuiltInContent";
+
+	public const string LoadMountsMetaKey = "LoadMounts";
+
+	[JsonIgnore, Hide, IgnoreDataMember]
+	public bool LoadBuiltInContent
+	{
+		get => GetMetaOrDefault( LoadBuiltInContentMetaKey, false );
+		set => SetMeta( LoadBuiltInContentMetaKey, value ? true : null );
+	}
+
+	[JsonIgnore, Hide, IgnoreDataMember]
+	public bool LoadMounts
+	{
+		get => GetMetaOrDefault( LoadMountsMetaKey, false );
+		set => SetMeta( LoadMountsMetaKey, value ? true : null );
+	}
+
 	/// <summary>
 	/// Shared preferences for agent instructions and local editor automation.
 	/// </summary>

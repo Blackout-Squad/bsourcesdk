@@ -26,6 +26,12 @@ public static partial class EditorUtility
 			if ( project.Config.Mounts == null ) return;
 			if ( project.Config.Mounts.Count == 0 ) return;
 
+			if ( !project.Config.LoadMounts && project.Config.Type != "mount" )
+			{
+				Log.Warning( $"'{project.Config.FullIdent}' requires mounts ({string.Join( ", ", project.Config.Mounts )}), but mounts are off. Turn on Load Mounts in Project Settings > Engine Content." );
+				return;
+			}
+
 			foreach ( var mountIdent in project.Config.Mounts )
 			{
 				var mount = Get( mountIdent );

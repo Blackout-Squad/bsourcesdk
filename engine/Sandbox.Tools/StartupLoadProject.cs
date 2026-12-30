@@ -141,8 +141,14 @@ static class StartupLoadProject
 		Project.Current.LastOpened = DateTime.Now;
 		project.Active = true;
 
+		if ( !project.Config.LoadBuiltInContent )
+		{
+			using var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: Unmount BuiltIn Content" );
+			UnmountBuiltInContent();
+		}
+
 		// defer this until after we've loaded the project, so if we're opening a mount addon we don't do it twice
-		Sandbox.Mounting.Directory.LoadSources();
+		Sandbox.Mounting.Directory.LoadSources( loadMounts: project.Config.LoadMounts || project.Config.Type == "mount" );
 		await EditorUtility.Projects.WaitForCompiles();
 
 		Step( "Initializing asset system" );
@@ -336,6 +342,23 @@ static class StartupLoadProject
 		}
 
 		return true;
+	}
+
+	static void UnmountBuiltInContent()
+	{
+		var removed = EngineFileSystem.UnmountBuiltInContent();
+		var folders = string.Join( ", ", EngineFileSystem.BuiltInContentFolders.Select( x => x.Folder ) );
+
+		if ( removed.Count == 0 )
+		{
+			Log.Warning( $"Built-in content ({folders}) is off for this project, but none of its native search paths could be removed, the asset system still scans it." );
+			return;
+		}
+
+		Log.Info( $"Built-in content ({folders}) is off for this project (Project Settings > Engine Content). Removed search paths: {string.Join( "; ", removed )}" );
+
+		if ( !Sandbox.Application.IsUnitTest )
+			IAssetSystem.UpdateMods();
 	}
 
 	static void UpdateProjectFilesystem( Project project )

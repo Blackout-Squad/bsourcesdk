@@ -72,13 +72,58 @@ internal static class EngineFileSystem
 		else
 		{
 			CoreContent.CreateAndMount( Root, "/core/" );
-			CoreContent.CreateAndMount( Root, "/addons/citizen/Assets/" );
-			CoreContent.CreateAndMount( Root, "/addons/content/Assets/" );
-
 			Assets.CreateAndMount( Root, "/core/" );
-			Assets.CreateAndMount( Root, "/addons/citizen/Assets/" );
-			Assets.CreateAndMount( Root, "/addons/content/Assets/" );
+
+			foreach ( var content in BuiltInContentFolders )
+			{
+				BuiltInContentMounts.Add( (CoreContent, CoreContent.CreateAndMount( Root, $"/{content.Folder}/" )) );
+				BuiltInContentMounts.Add( (Assets, Assets.CreateAndMount( Root, $"/{content.Folder}/" )) );
+			}
 		}
+	}
+
+	internal static readonly (string Folder, string Mod)[] BuiltInContentFolders =
+	[
+		("addons/citizen/Assets", "mod_citizen"),
+		("addons/content/Assets", "mod_content"),
+	];
+
+	static readonly List<(BaseFileSystem Parent, BaseFileSystem Mount)> BuiltInContentMounts = new();
+
+	internal static bool IsBuiltInContentUnmounted { get; private set; }
+
+	internal static IReadOnlyList<string> UnmountBuiltInContent()
+	{
+		var removed = new List<string>();
+		if ( IsBuiltInContentUnmounted || Root is null )
+			return removed;
+
+		IsBuiltInContentUnmounted = true;
+
+		foreach ( var (parent, mount) in BuiltInContentMounts )
+			parent.UnMount( mount );
+
+		BuiltInContentMounts.Clear();
+
+		foreach ( var (folder, mod) in BuiltInContentFolders )
+		{
+			var full = Root.GetFullPath( folder );
+			var spellings = new[] { full, full.ToLowerInvariant(), full.Replace( '\\', '/' ), full.Replace( '\\', '/' ).ToLowerInvariant(), folder, folder.ToLowerInvariant() }
+				.SelectMany( x => new[] { x, x.TrimEnd( '/', '\\' ) + "/", x.TrimEnd( '/', '\\' ) + "\\" } )
+				.Distinct()
+				.ToArray();
+
+			foreach ( var group in new[] { mod, "GAME", "CONTENT", "PROJECT", "GAMEROOT" } )
+			{
+				foreach ( var path in spellings )
+				{
+					if ( NativeEngine.EngineGlue.RemoveSearchPath( path, group ) )
+						removed.Add( $"{group}: {path}" );
+				}
+			}
+		}
+
+		return removed;
 	}
 
 	/// <summary>
